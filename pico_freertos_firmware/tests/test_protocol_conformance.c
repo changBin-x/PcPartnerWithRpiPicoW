@@ -1,10 +1,47 @@
-#include "metrics_parser.h"
+/**
+ * @file test_protocol_conformance.c
+ * @brief PC 端与固件端 UDP 指标/控制/心跳协议跨语言一致性测试。
+ */
 
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "cJSON.h"
+
+#include "heartbeat.h"
+#include "metrics_parser.h"
+#include "udp_control.h"
 #include "generated/udp_packets_data.h"
+
+/* 对比两个 HBEAT JSON 字符串的语义字段（hb/th/fw/rssi/mode）是否完全一致。 */
+static void assert_hbeat_json_parity(const char* actual_json,
+                                     const char* sample_json,
+                                     const char* expected_fw) {
+  static const char* const kIntKeys[] = {"hb", "th", "rssi", "mode"};
+  cJSON* actual = cJSON_Parse(actual_json);
+  cJSON* sample = cJSON_Parse(sample_json);
+
+  assert((actual != NULL) && cJSON_IsObject(actual));
+  assert((sample != NULL) && cJSON_IsObject(sample));
+
+  for (size_t i = 0; i < sizeof(kIntKeys) / sizeof(kIntKeys[0]); ++i) {
+    const cJSON* a_item = cJSON_GetObjectItemCaseSensitive(actual, kIntKeys[i]);
+    const cJSON* s_item = cJSON_GetObjectItemCaseSensitive(sample, kIntKeys[i]);
+    assert(cJSON_IsNumber(a_item) && cJSON_IsNumber(s_item));
+    assert(a_item->valueint == s_item->valueint);
+  }
+
+  const cJSON* a_fw = cJSON_GetObjectItemCaseSensitive(actual, "fw");
+  const cJSON* s_fw = cJSON_GetObjectItemCaseSensitive(sample, "fw");
+  assert(cJSON_IsString(a_fw) && (a_fw->valuestring != NULL));
+  assert(cJSON_IsString(s_fw) && (s_fw->valuestring != NULL));
+  assert(strcmp(a_fw->valuestring, expected_fw) == 0);
+  assert(strcmp(s_fw->valuestring, expected_fw) == 0);
+
+  cJSON_Delete(actual);
+  cJSON_Delete(sample);
+}
 
 /* 数据集由 tools/gen_protocol_fixtures.py 生成：合法报文全部来自 PC 端真实的
  * pc_metrics.protocol.encode_packet，非法报文为手写样本。本测试逐条断言固件
@@ -86,6 +123,58 @@ int main(void) {
   assert(metrics_parser_parse(&parser, kPacket, sizeof(kPacket) - 1,
                               &metrics) == kMetricsErrStaleSeq);
   printf("PASS: 重复 seq 判为过期\n");
+
+  /* CTL 控制报文跨语言一致性检查。 */
+  assert(kUdpCtlCaseCount >= 6u);
+  unsigned int ctl_ok = 0;
+  unsigned int ctl_bad = 0;
+  for (unsigned int i = 0; i < kUdpCtlCaseCount; ++i) {
+    const UdpCtlCase* c = &kUdpCtlCases[i];
+    if ((memchr(c->packet, '\0', (size_t)c->length) == NULL) &&
+        (strlen(c->packet) != (size_t)c->length)) {
+      printf("FAIL: CTL 用例「%s」长度字段 %u 与实际长度 %zu 不一致\n", c->name,
+             c->length, strlen(c->packet));
+      return 1;
+    }
+    UdpControlAction act;
+    memset(&act, 0x5a, sizeof(act));
+    bool ok = udp_control_parse(c->packet, (size_t)c->length, &act);
+    if (ok != (c->expected_ok != 0)) {
+      printf("FAIL: CTL 用例「%s」期望 %d，实际 %d\n", c->name, c->expected_ok,
+             ok ? 1 : 0);
+      return 1;
+    }
+    if (ok) {
+      ++ctl_ok;
+      assert(act.type != kUdpCtlNone);
+      assert((int)act.type == c->expected_type);
+    } else {
+      ++ctl_bad;
+      const unsigned char* raw = (const unsigned char*)&act;
+      for (size_t b = 0; b < sizeof(act); ++b) {
+        if (raw[b] != 0x5a) {
+          printf("FAIL: CTL 用例「%s」被拒绝却改写了输出\n", c->name);
+          return 1;
+        }
+      }
+    }
+  }
+  assert(ctl_ok >= 3u && ctl_bad >= 3u);
+  printf("PASS: CTL 一致性 %u 条合法 / %u 条拒绝，共 %u 条\n", ctl_ok, ctl_bad,
+         kUdpCtlCaseCount);
+
+  /* HBEAT 心跳 JSON 格式化一致性检查（使用 cJSON 对比语义字段）。 */
+  SystemSnapshot hb_snap;
+  memset(&hb_snap, 0, sizeof(hb_snap));
+  hb_snap.theme_id = kThemeBento;
+  hb_snap.wifi_connected = true;
+  hb_snap.ui_mode = kUiModeDashboard;
+  char hb_buf[kHeartbeatMaxJsonBytes];
+  int hb_len = heartbeat_format_json(&hb_snap, kFirmwareVersionString, -58,
+                                     hb_buf, sizeof(hb_buf));
+  assert(hb_len > 0);
+  assert_hbeat_json_parity(hb_buf, kHbeatSampleJson, kFirmwareVersionString);
+  printf("PASS: HBEAT 格式化一致性\n");
 
   printf("PASS: test_protocol_conformance\n");
   return 0;

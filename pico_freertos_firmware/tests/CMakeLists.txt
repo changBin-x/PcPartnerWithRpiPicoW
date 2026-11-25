@@ -99,6 +99,8 @@ add_executable(test_asset_store
 add_executable(test_protocol_conformance
     test_protocol_conformance.c
     ../src/network/metrics_parser.c
+    ../src/network/udp_control.c
+    ../src/network/heartbeat.c
 )
 target_link_libraries(test_protocol_conformance cjson_lib)
 # 生成的数据集里中文字面量与超长 JSON 行不参与风格闸门。
