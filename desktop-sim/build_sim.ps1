@@ -27,6 +27,8 @@ $sources = @(
   "$fw\src\logic\theme_switch.c",
   "$fw\src\state\system_state.c",
   "$fw\src\network\metrics_parser.c",
+  "$fw\src\network\udp_control.c",
+  "$fw\src\network\heartbeat.c",
   "$fw\src\services\lunar_service.c",
   "$fw\src\services\ntp_service.c",
   "$fw\src\services\weather_service.c",

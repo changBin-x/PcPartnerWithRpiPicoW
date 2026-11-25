@@ -167,6 +167,15 @@ target_link_libraries(test_udp_control cjson_lib)
 
 add_test(NAME udp_control COMMAND test_udp_control)
 
+# --------------------------------------------------- 心跳状态机（纯逻辑）
+add_executable(test_heartbeat
+    test_heartbeat.c
+    ../src/network/heartbeat.c
+)
+target_link_libraries(test_heartbeat cjson_lib)
+
+add_test(NAME heartbeat COMMAND test_heartbeat)
+
 # ------------------------------- 端到端：真实报文字节 → 状态机 → 渲染成图
 add_executable(test_pipeline_e2e
     test_pipeline_e2e.c

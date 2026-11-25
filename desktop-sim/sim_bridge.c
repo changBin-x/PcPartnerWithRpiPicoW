@@ -8,7 +8,6 @@
  *   3. 用本机墙钟代替 NTP / 用注入数据代替高德 HTTPS 天气（界面口径不变）。
  */
 
-#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,13 +16,14 @@
 #include <windows.h>
 
 #include "asset_store.h"
-#include "cJSON.h"
+#include "heartbeat.h"
 #include "lunar_service.h"
 #include "metrics_parser.h"
 #include "ntp_service.h"
 #include "st7735s_driver.h"
 #include "system_state.h"
 #include "theme_switch.h"
+#include "udp_control.h"
 #include "ui_render.h"
 #include "weather_service.h"
 
@@ -133,8 +133,8 @@ SIM_EXPORT int sim_feed_packet(const unsigned char* data, unsigned int length) {
     parser_ready = 1;
   }
   PcMetricsData metrics;
-  const MetricsParseResult result =
-      metrics_parser_parse(&parser, (const char*)data, (size_t)length, &metrics);
+  const MetricsParseResult result = metrics_parser_parse(
+      &parser, (const char*)data, (size_t)length, &metrics);
   if (result != kMetricsParseOk) {
     ++s_invalid_packets;
     return (int)result;
@@ -156,13 +156,12 @@ SIM_EXPORT void sim_tick(void) {
   system_state_check_timeouts((uint32_t)now_ms);
 
   const time_t unix_utc = time(NULL);
-  const uint32_t local =
-      ntp_service_local_unix((uint32_t)unix_utc) % 86400u;
+  const uint32_t local = ntp_service_local_unix((uint32_t)unix_utc) % 86400u;
   (void)local; /* 仅证明换算路径可用；真正使用在下面 civil 换算 */
 
   ClockData clock;
-  if (!ntp_service_civil_from_unix(
-          ntp_service_local_unix((uint32_t)unix_utc), &clock)) {
+  if (!ntp_service_civil_from_unix(ntp_service_local_unix((uint32_t)unix_utc),
+                                   &clock)) {
     return;
   }
   clock.time_synced = true;
@@ -330,9 +329,8 @@ static bool sim_valid_utf8_text(const char* s, size_t max_bytes) {
  */
 SIM_EXPORT int sim_feed_weather_push(const char* city, const char* weather,
                                      int temperature, unsigned int ts) {
-  if (!sim_valid_utf8_text(city, 24u) ||
-      !sim_valid_utf8_text(weather, 24u) || ts == 0u ||
-      temperature < -80 || temperature > 70) {
+  if (!sim_valid_utf8_text(city, 24u) || !sim_valid_utf8_text(weather, 24u) ||
+      ts == 0u || temperature < -80 || temperature > 70) {
     return -1;
   }
   WeatherData data;
@@ -347,94 +345,41 @@ SIM_EXPORT int sim_feed_weather_push(const char* city, const char* weather,
 }
 
 /**
- * @brief 喂入 CTL 控制 JSON（支持 theme / wx / probe 指令）。
+ * @brief 喂入 CTL 控制 JSON（复用 udp_control_parse，支持 theme/wx/probe）。
  *
  * @param json   指向 JSON 字节缓冲区的指针。
  * @param length 缓冲区字节长度。
- * @return 0 成功；-1 空指针或零长度；-2 非法 JSON、非对象或尾部有非空白字符；
- *         -3 缺少字符串字段 c；-4 theme id 非法；-5 wx 字段非法；-6 未知指令。
+ * @return 成功返回 0；报文非法、指令无效或状态写入失败返回 -1。
  */
 SIM_EXPORT int sim_feed_ctl_json(const char* json, unsigned int length) {
-  if (json == NULL || length == 0u) {
+  UdpControlAction action;
+  if (!udp_control_parse(json, (size_t)length, &action)) {
     return -1;
   }
-  const char* parse_end = NULL;
-  cJSON* root = cJSON_ParseWithLengthOpts(json, (size_t)length, &parse_end, 0);
-  if (root == NULL || !cJSON_IsObject(root) || parse_end == NULL ||
-      parse_end < json || parse_end > json + length) {
-    cJSON_Delete(root);
-    return -2;
+  switch (action.type) {
+    case kUdpCtlTheme:
+      system_state_set_theme(action.theme_id);
+      return 0;
+    case kUdpCtlWx:
+      return sim_feed_weather_push(action.wx.city, action.wx.weather,
+                                   action.wx.temperature,
+                                   (unsigned int)action.wx.ts);
+    case kUdpCtlProbe:
+      return 0;
+    default:
+      return -1;
   }
-  for (const char* p = parse_end; p < json + length; ++p) {
-    if (*p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
-      cJSON_Delete(root);
-      return -2;
-    }
-  }
-  const cJSON* cmd = cJSON_GetObjectItemCaseSensitive(root, "c");
-  if (!cJSON_IsString(cmd) || cmd->valuestring == NULL) {
-    cJSON_Delete(root);
-    return -3;
-  }
-  int rc = 0;
-  if (strcmp(cmd->valuestring, "theme") == 0) {
-    const cJSON* id = cJSON_GetObjectItemCaseSensitive(root, "id");
-    if (!cJSON_IsNumber(id) || !isfinite(id->valuedouble) ||
-        id->valuedouble < 0.0 || id->valuedouble >= (double)kThemeCount ||
-        (double)(int)id->valuedouble != id->valuedouble) {
-      rc = -4;
-    } else {
-      system_state_set_theme((UiThemeId)(int)id->valuedouble);
-    }
-  } else if (strcmp(cmd->valuestring, "wx") == 0) {
-    const cJSON* t = cJSON_GetObjectItemCaseSensitive(root, "t");
-    const cJSON* wt = cJSON_GetObjectItemCaseSensitive(root, "wt");
-    const cJSON* city = cJSON_GetObjectItemCaseSensitive(root, "city");
-    const cJSON* ts = cJSON_GetObjectItemCaseSensitive(root, "ts");
-    if (!cJSON_IsNumber(t) || !isfinite(t->valuedouble) ||
-        t->valuedouble < -80.0 || t->valuedouble > 70.0 ||
-        !cJSON_IsString(wt) || !sim_valid_utf8_text(wt->valuestring, 24u) ||
-        !cJSON_IsString(city) ||
-        !sim_valid_utf8_text(city->valuestring, 24u) ||
-        !cJSON_IsNumber(ts) || !isfinite(ts->valuedouble) ||
-        ts->valuedouble < 1.0 || ts->valuedouble > 4294967295.0 ||
-        (double)(uint32_t)ts->valuedouble != ts->valuedouble) {
-      rc = -5;
-    } else {
-      const double tv = t->valuedouble;
-      const int temp_i = (int)(tv >= 0.0 ? tv + 0.5 : tv - 0.5);
-      rc = sim_feed_weather_push(city->valuestring, wt->valuestring, temp_i,
-                                 (unsigned int)(uint32_t)ts->valuedouble);
-    }
-  } else if (strcmp(cmd->valuestring, "probe") == 0) {
-    rc = 0;
-  } else {
-    rc = -6;
-  }
-  cJSON_Delete(root);
-  return rc;
 }
 
 /**
- * @brief 生成当前状态的 HBEAT JSON 字符串。
+ * @brief 生成当前状态的 HBEAT JSON 字符串（复用固件 heartbeat_format_json）。
  *
  * @param out 输出字符缓冲区。
  * @param cap 输出缓冲区容量（字节，含结尾 NUL）。
  * @return 写入长度（不含结尾 NUL）；指针为空、容量不足或格式化失败返回 -1。
  */
 SIM_EXPORT int sim_poll_heartbeat(char* out, unsigned int cap) {
-  if (out == NULL || cap == 0u) {
-    return -1;
-  }
   SystemSnapshot snap;
   system_state_get_snapshot(&snap);
-  const int mode = snap.wifi_connected ? 1 : 2;
-  int n = snprintf(
-      out, (size_t)cap,
-      "{\"hb\":1,\"th\":%d,\"fw\":\"1.5.0-sim\",\"rssi\":-55,\"mode\":%d}",
-      (int)snap.theme_id, mode);
-  if (n < 0 || (unsigned int)n >= cap) {
-    return -1;
-  }
-  return n;
+  return heartbeat_format_json(&snap, "1.5.0-sim", -55, out, (size_t)cap);
 }

@@ -6,7 +6,11 @@
 
 #include "ui_theme_id.h"
 
-typedef enum { kUiModeDashboard = 0, kUiModeClock = 1 } UiMode;
+typedef enum {
+  kUiModeDashboard = 0, /**< 电脑指标仪表盘模式。 */
+  kUiModeClock = 1,     /**< 时钟/农历/天气模式。 */
+  kUiModeProvision = 2  /**< Wi-Fi 配网引导模式。 */
+} UiMode;
 
 /** UDP v2 身份标签最大长度（不含结尾 NUL）。 */
 #define kPcMetricsLabelMax 16
