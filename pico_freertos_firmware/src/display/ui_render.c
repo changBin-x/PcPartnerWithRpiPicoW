@@ -171,10 +171,14 @@ static void format_lunar(const LunarData* lunar, char* out, size_t size) {
   snprintf(out, size, "%s %s", lunar->gz_year, lunar->lunar_md);
 }
 
-/** @brief 天气，形如 "晴 23度"；无效时给出占位。 */
+/** @brief 天气，形如 "晴 23度"；过期加“旧 ”，无效时给出占位。 */
 static void format_weather(const WeatherData* weather, char* out, size_t size) {
-  if (!weather->valid || weather->is_stale) {
+  if (!weather->valid) {
     snprintf(out, size, "天气暂不可用");
+    return;
+  }
+  if (weather->is_stale) {
+    snprintf(out, size, "旧 %s %d度", weather->weather, weather->temperature);
     return;
   }
   snprintf(out, size, "%s %d度", weather->weather, weather->temperature);
@@ -345,13 +349,25 @@ static void swiss_page_b(const UiSurface* s, const SystemSnapshot* snap,
                          : "--";
   text_right(s, 122, 96, 8, p->muted, p->bg, city);
 
-  if (snap->weather.valid && !snap->weather.is_stale) {
-    text_at(s, 6, 116, 11, p->fg, p->bg, snap->weather.weather);
+  if (snap->weather.valid) {
     snprintf(buf, sizeof buf, "%d", snap->weather.temperature);
+    int temp_x = 110 - ui_font_width(24, buf);
+    int wx_right = temp_x - 2;
+    if (wx_right < 8) {
+      wx_right = 8;
+    }
+    char wx_text[40];
+    if (snap->weather.is_stale) {
+      snprintf(wx_text, sizeof wx_text, "旧 %s", snap->weather.weather);
+    } else {
+      snprintf(wx_text, sizeof wx_text, "%s", snap->weather.weather);
+    }
+    text_fit(s, 6, 116, 11, wx_right, p->fg, p->bg, wx_text);
     text_right(s, 110, 110, 24, p->accent, p->bg, buf);
     text_at(s, 112, 122, 10, p->muted, p->bg, "度");
     text_at(s, 6, 144, 8, p->muted, p->bg, "实时气象");
-    text_right(s, 122, 144, 8, p->muted, p->bg, "已同步");
+    text_right(s, 122, 144, 8, p->muted, p->bg,
+               snap->weather.is_stale ? "缓存" : "已同步");
   } else {
     text_at(s, 6, 116, 11, p->dim, p->bg, "天气暂不可用");
     text_at(s, 6, 144, 8, p->dim, p->bg, "正在联网同步...");
@@ -558,7 +574,7 @@ static void bento_page_b(const UiSurface* s, const SystemSnapshot* snap,
   char buf[48];
   char date[32];
   char lunar[40];
-  char weather[40];
+  char weather[48];
   gfx_clear(s, p->bg);
   if (snap->wifi_connected) {
     dot(s, 3, 4, 4, p->accent_2);
@@ -752,17 +768,23 @@ static void scope_page_b(const UiSurface* s, const SystemSnapshot* snap,
   text_at(s, 5, 127, 8, p->muted, p->bg, "时间同步源: 阿里云节点");
 
   gfx_fill(s, 0, 142, kUiScreenWidth, 18, p->surface);
-  snprintf(buf, sizeof buf, "温度 %d度",
-           snap->weather.valid ? snap->weather.temperature : 0);
-  text_at(s, 4, 145, 8, p->fg, p->surface, buf);
-  /* 只追加天气现象词：format_weather 会重复拼温度，长天气词还会被截断。 */
-  const char* weather_word =
-      (snap->weather.valid && !snap->weather.is_stale)
-          ? ((snap->weather.weather[0] != '\0') ? snap->weather.weather
-                                                : "未知")
-          : "暂无";
-  text_fit(s, 8 + ui_font_width(8, buf), 145, 8, 124, p->fg, p->surface,
-           weather_word);
+  if (!snap->weather.valid) {
+    text_at(s, 4, 145, 8, p->dim, p->surface, "天气暂不可用");
+  } else {
+    snprintf(buf, sizeof buf, "温度 %d度", snap->weather.temperature);
+    text_at(s, 4, 145, 8, p->fg, p->surface, buf);
+    /* 只追加天气现象词：format_weather 会重复拼温度，长天气词还会被截断。 */
+    char wx_word[40];
+    const char* raw_wx =
+        (snap->weather.weather[0] != '\0') ? snap->weather.weather : "未知";
+    if (snap->weather.is_stale) {
+      snprintf(wx_word, sizeof wx_word, "旧 %s", raw_wx);
+    } else {
+      snprintf(wx_word, sizeof wx_word, "%s", raw_wx);
+    }
+    text_fit(s, 8 + ui_font_width(8, buf), 145, 8, 124, p->fg, p->surface,
+             wx_word);
+  }
 }
 
 /* ------------------------------------------------------- 流派五：战术机甲 */
@@ -989,11 +1011,18 @@ static bool snapshot_changed(const SystemSnapshot* a, const SystemSnapshot* b) {
          a->wifi_connected != b->wifi_connected ||
          a->metrics.seq != b->metrics.seq ||
          a->clock.second != b->clock.second ||
-         a->clock.minute != b->clock.minute ||
+         a->clock.minute != b->clock.minute || a->clock.hour != b->clock.hour ||
+         a->clock.day != b->clock.day || a->clock.month != b->clock.month ||
+         a->clock.weekday != b->clock.weekday ||
          a->clock.time_synced != b->clock.time_synced ||
          a->lunar.valid != b->lunar.valid ||
+         strcmp(a->lunar.gz_year, b->lunar.gz_year) != 0 ||
+         strcmp(a->lunar.lunar_md, b->lunar.lunar_md) != 0 ||
          a->weather.valid != b->weather.valid ||
-         a->weather.is_stale != b->weather.is_stale;
+         a->weather.is_stale != b->weather.is_stale ||
+         a->weather.temperature != b->weather.temperature ||
+         strcmp(a->weather.city, b->weather.city) != 0 ||
+         strcmp(a->weather.weather, b->weather.weather) != 0;
 }
 
 int ui_render_collect_dirty_regions(const SystemSnapshot* previous,

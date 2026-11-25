@@ -8,6 +8,7 @@
 #include "asset_store.h"
 #include "st7735s_driver.h"
 #include "system_state.h"
+#include "ui_font.h"
 #include "ui_render.h"
 #include "ui_theme.h"
 
@@ -172,9 +173,112 @@ static void test_dirty_regions(void) {
   b = a;
   b.ui_mode = kUiModeClock;
   CHECK(ui_render_collect_dirty_regions(&a, &b, rects, 8) == 1);
+  b = a;
+  b.weather.temperature = 24;
+  CHECK(ui_render_collect_dirty_regions(&a, &b, rects, 8) == 1);
+  b = a;
+  snprintf(b.weather.city, sizeof(b.weather.city), "扬州");
+  CHECK(ui_render_collect_dirty_regions(&a, &b, rects, 8) == 1);
+  b = a;
+  snprintf(b.weather.weather, sizeof(b.weather.weather), "小雨");
+  CHECK(ui_render_collect_dirty_regions(&a, &b, rects, 8) == 1);
+  b = a;
+  b.weather.valid = false;
+  CHECK(ui_render_collect_dirty_regions(&a, &b, rects, 8) == 1);
+  b = a;
+  b.weather.is_stale = true;
+  CHECK(ui_render_collect_dirty_regions(&a, &b, rects, 8) == 1);
+  b = a;
+  b.clock.hour = (b.clock.hour + 1) % 24;
+  CHECK(ui_render_collect_dirty_regions(&a, &b, rects, 8) == 1);
+  b = a;
+  b.clock.day = 7;
+  CHECK(ui_render_collect_dirty_regions(&a, &b, rects, 8) == 1);
+  b = a;
+  snprintf(b.lunar.lunar_md, sizeof(b.lunar.lunar_md), "十月初八");
+  CHECK(ui_render_collect_dirty_regions(&a, &b, rects, 8) == 1);
   CHECK(ui_render_collect_dirty_regions(NULL, &a, rects, 8) == 1);
   CHECK(ui_render_collect_dirty_regions(&a, &b, NULL, 8) == 0);
   CHECK(ui_render_collect_dirty_regions(&a, &b, rects, 0) == 0);
+}
+
+static void test_stale_weather_renders_old_prefix(void) {
+  SystemSnapshot snap;
+  fill_snapshot(&snap);
+  snap.theme_id = kThemeSwiss;
+  snap.ui_mode = kUiModeClock;
+  DisplayBackend backend = make_backend();
+  const UiThemePalette* palette = ui_theme_get(kThemeSwiss);
+
+  snap.weather.is_stale = false;
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  uint16_t fresh_band[kDisplayWidth * (kDisplayHeight - 92)];
+  memcpy(fresh_band, &g_frame[92 * kDisplayWidth], sizeof(fresh_band));
+
+  snap.weather.is_stale = true;
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  /* 过期天气仍保留温度大字，仅追加“旧 ”前缀与“缓存”状态。 */
+  CHECK(count_ink(90, 110, 34, 24, palette->bg) > 20);
+  CHECK(memcmp(fresh_band, &g_frame[92 * kDisplayWidth], sizeof(fresh_band)) !=
+        0);
+
+  /* 负温度 "-15" + 长过期天气不得与温度大字重叠。 */
+  snprintf(snap.weather.weather, sizeof(snap.weather.weather),
+           "强雷阵雨转暴雨");
+  snap.weather.temperature = -15;
+  snap.weather.is_stale = true;
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  const int temp_x = 110 - ui_font_width(24, "-15");
+  CHECK(count_ink(temp_x, 110, 110 - temp_x, 24, palette->bg) > 20);
+  CHECK(count_ink(6, 116, temp_x - 8, 12, palette->bg) > 10);
+  CHECK(count_ink(temp_x - 2, 116, 2, 12, palette->bg) == 0);
+}
+
+static void test_scope_and_bento_stale_weather(void) {
+  SystemSnapshot snap;
+  fill_snapshot(&snap);
+  DisplayBackend backend = make_backend();
+
+  /* 示波页 B：!valid 时直接显示“天气暂不可用”，is_stale 时显示“旧 ...”。 */
+  snap.theme_id = kThemeScope;
+  snap.ui_mode = kUiModeClock;
+  const UiThemePalette* scope_p = ui_theme_get(kThemeScope);
+
+  snap.weather.valid = false;
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  CHECK(count_ink(4, 145, 70, 10, scope_p->surface) > 20);
+  uint16_t invalid_band[kDisplayWidth * 18];
+  memcpy(invalid_band, &g_frame[142 * kDisplayWidth], sizeof(invalid_band));
+
+  snap.weather.valid = true;
+  snap.weather.is_stale = false;
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  uint16_t fresh_band[kDisplayWidth * 18];
+  memcpy(fresh_band, &g_frame[142 * kDisplayWidth], sizeof(fresh_band));
+  CHECK(memcmp(invalid_band, fresh_band, sizeof(fresh_band)) != 0);
+
+  snap.weather.is_stale = true;
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  CHECK(memcmp(fresh_band, &g_frame[142 * kDisplayWidth], sizeof(fresh_band)) !=
+        0);
+
+  /* 便当页 B：超长天气 + 极值温度 -80 + is_stale。 */
+  snap.theme_id = kThemeBento;
+  snap.ui_mode = kUiModeClock;
+  const UiThemePalette* bento_p = ui_theme_get(kThemeBento);
+  snprintf(snap.weather.weather, sizeof(snap.weather.weather),
+           "强雷阵雨转大暴雨");
+  snap.weather.temperature = -80;
+  snap.weather.is_stale = false;
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  uint16_t bento_fresh[kDisplayWidth * 62];
+  memcpy(bento_fresh, &g_frame[62 * kDisplayWidth], sizeof(bento_fresh));
+
+  snap.weather.is_stale = true;
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  CHECK(count_ink(69, 78, 50, 14, bento_p->surface) > 10);
+  CHECK(memcmp(bento_fresh, &g_frame[62 * kDisplayWidth],
+               sizeof(bento_fresh)) != 0);
 }
 
 static void test_clock_text_visible(void) {
@@ -212,6 +316,8 @@ int main(void) {
   test_all_screens_render();
   test_themes_differ();
   test_dirty_regions();
+  test_stale_weather_renders_old_prefix();
+  test_scope_and_bento_stale_weather();
   test_clock_text_visible();
   test_argument_validation();
   if (g_failures != 0) {

@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "cJSON.h"
+#include "system_state.h"
 
 /* 高德响应体上限与 pico/weather.py 保持一致，避免异常服务器把
  * 解析器拖进大内存分配。 */
@@ -387,6 +388,7 @@ bool weather_service_parse_ip_json(const char* json, char* out_adcode,
 
 #include "FreeRTOS.h"
 #include "asset_store.h"
+#include "firmware_checkin.h"
 #include "firmware_secrets.h"
 #include "lwip/dns.h"
 #include "lwip/ip_addr.h"
@@ -401,14 +403,15 @@ bool weather_service_parse_ip_json(const char* json, char* out_adcode,
 #include "mbedtls_time_source.h"
 #include "pico/cyw43_arch.h"
 #include "semphr.h"
-#include "firmware_checkin.h"
-#include "system_state.h"
 #include "task.h"
 #include "wifi_manager.h"
 
 #define kWeatherHost "restapi.amap.com"
 #define kWeatherPort 443
 #define kWeatherRefreshMs (30u * 60u * 1000u)
+#define kWeatherPushTtlMs (90u * 60u * 1000u)
+#define kWeatherPushTtlTicks \
+  ((uint32_t)((uint64_t)kWeatherPushTtlMs * configTICK_RATE_HZ / 1000u))
 #define kWeatherConnectTimeoutMs 10000u
 #define kWeatherTlsWaitMs 5000u
 #define kWeatherRequestBytes 512u
@@ -449,12 +452,37 @@ static const char* volatile s_weather_key = kFirmwareAmapWebKey;
 
 static char s_request[kWeatherRequestBytes];
 static char s_response[kWeatherResponseBytes];
+/* 互斥量保护 s_last_weather、s_has_last_weather、s_push_active、
+ * s_last_push_tick 及伴随的 system_state_update_weather() 写入，避免
+ * udp_listener_task 与 weather_task 交错覆盖天气状态。 */
+static SemaphoreHandle_t s_weather_mutex = NULL;
 static WeatherData s_last_weather;
 static bool s_has_last_weather = false;
+static bool s_push_active = false;
+static uint32_t s_last_push_tick = 0u;
 static char s_dynamic_adcode[8] = {0};
 static bool s_ip_loc_done = false;
 static int s_ip_loc_attempts = 0;
 static bool s_last_wifi_ready = false;
+
+static void weather_mutex_init(void) {
+  if (s_weather_mutex == NULL) {
+    s_weather_mutex = xSemaphoreCreateMutex();
+  }
+}
+
+static void weather_lock(void) {
+  weather_mutex_init();
+  if (s_weather_mutex != NULL) {
+    (void)xSemaphoreTake(s_weather_mutex, portMAX_DELAY);
+  }
+}
+
+static void weather_unlock(void) {
+  if (s_weather_mutex != NULL) {
+    (void)xSemaphoreGive(s_weather_mutex);
+  }
+}
 
 static void weather_log_error(const char* stage, int error) {
   char text[128];
@@ -978,16 +1006,20 @@ static bool weather_fetch_ip_location(void) {
 }
 
 static void weather_mark_stale(void) {
-  WeatherData stale;
-  if (s_has_last_weather) {
-    stale = s_last_weather;
-    stale.valid = true;
-  } else {
-    memset(&stale, 0, sizeof(stale));
-    stale.valid = false;
+  weather_lock();
+  if (!s_push_active) {
+    WeatherData stale;
+    if (s_has_last_weather) {
+      stale = s_last_weather;
+      stale.valid = true;
+    } else {
+      memset(&stale, 0, sizeof(stale));
+      stale.valid = false;
+    }
+    stale.is_stale = true;
+    system_state_update_weather(&stale);
   }
-  stale.is_stale = true;
-  system_state_update_weather(&stale);
+  weather_unlock();
 }
 
 static int weather_fetch_once(void) {
@@ -1051,11 +1083,21 @@ static int weather_fetch_once(void) {
     return -1;
   }
 
-  s_last_weather = weather;
-  s_has_last_weather = true;
-  system_state_update_weather(&weather);
-  printf("天气更新：%s %s %d℃。\n", weather.city, weather.weather,
-         weather.temperature);
+  bool committed = false;
+  weather_lock();
+  if (!s_push_active) {
+    s_last_weather = weather;
+    s_has_last_weather = true;
+    system_state_update_weather(&weather);
+    committed = true;
+  }
+  weather_unlock();
+  if (committed) {
+    printf("天气更新：%s %s %d℃。\n", weather.city, weather.weather,
+           weather.temperature);
+  } else {
+    printf("收到主机推送天气，丢弃本次高德覆盖。\n");
+  }
 
   mbedtls_ssl_close_notify(&s_ssl);
   weather_tcp_close();
@@ -1076,22 +1118,67 @@ static bool weather_key_is_valid(const char* key) {
   return true;
 }
 
+static void weather_commit_push(const WeatherData* data) {
+  weather_lock();
+  s_last_push_tick = (uint32_t)xTaskGetTickCount();
+  s_push_active = true;
+  s_last_weather = *data;
+  s_has_last_weather = true;
+  system_state_update_weather(data);
+  weather_unlock();
+}
+
+bool weather_service_is_push_fresh(uint32_t now_ticks) {
+  weather_lock();
+  bool fresh = false;
+  if (s_push_active) {
+    const int32_t elapsed = (int32_t)(now_ticks - s_last_push_tick);
+    /* 若调用方读取 tick 后发生抢占导致 now_ticks 略早于 s_last_push_tick，
+     * 负差值仍视为刚收到推送、处于有效期内。 */
+    if (elapsed <= 0 || (uint32_t)elapsed < kWeatherPushTtlTicks) {
+      fresh = true;
+    }
+  }
+  weather_unlock();
+  return fresh;
+}
+
+void weather_service_check_push_stale(uint32_t now_ms) {
+  (void)now_ms;
+  weather_lock();
+  if (s_push_active) {
+    const uint32_t now_ticks = (uint32_t)xTaskGetTickCount();
+    if ((uint32_t)(now_ticks - s_last_push_tick) >= kWeatherPushTtlTicks) {
+      s_push_active = false;
+      WeatherData stale;
+      if (s_has_last_weather) {
+        stale = s_last_weather;
+        stale.valid = true;
+      } else {
+        memset(&stale, 0, sizeof(stale));
+        stale.valid = false;
+      }
+      stale.is_stale = true;
+      system_state_update_weather(&stale);
+    }
+  }
+  weather_unlock();
+}
+
 static void weather_task(void* argument) {
   (void)argument;
 
   const char* key = s_weather_key;
-  if (key[0] == '\0') {
-    printf("未配置高德 Web 服务 Key，天气模块跳过，其它功能照常运行。\n");
-    /* 配置缺失是设计内行为，摘掉监视槽位，避免整机反复复位。 */
-    FIRMWARE_CHECK_IN_DISABLE(kSupervisorSlotWeather);
-    vTaskDelete(NULL);
-    return;
-  }
-  if (!weather_key_is_valid(key)) {
-    printf("高德 Web 服务 Key 格式非法，天气模块跳过。\n");
-    FIRMWARE_CHECK_IN_DISABLE(kSupervisorSlotWeather);
-    vTaskDelete(NULL);
-    return;
+  if (key[0] == '\0' || !weather_key_is_valid(key)) {
+    printf(key[0] == '\0'
+               ? "未配置高德 Web 服务 Key，仅保留主机推送天气。\n"
+               : "高德 Web 服务 Key 格式非法，仅保留主机推送天气。\n");
+    for (;;) {
+      FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
+      weather_service_check_push_stale(
+          (uint32_t)pdTICKS_TO_MS(xTaskGetTickCount()));
+      vTaskDelay(pdMS_TO_TICKS(5000));
+    }
   }
 
   mbedtls_time_source_init();
@@ -1100,9 +1187,13 @@ static void weather_task(void* argument) {
    * 的（还有别的模块正在申请内存），所以退避重试，而不是永久关闭天气，
    * 更不能让任务直接消失——那会拖垮监督任务。等待期间照常签到。 */
   while (!weather_tls_init()) {
-    weather_mark_stale();
+    if (!weather_service_is_push_fresh((uint32_t)xTaskGetTickCount())) {
+      weather_mark_stale();
+    }
     for (int i = 0; i < 12; ++i) {
       FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
+      weather_service_check_push_stale(
+          (uint32_t)pdTICKS_TO_MS(xTaskGetTickCount()));
       vTaskDelay(pdMS_TO_TICKS(5000));
     }
     printf("天气模块初始化重试中。\n");
@@ -1114,6 +1205,8 @@ static void weather_task(void* argument) {
 
   for (;;) {
     FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
+    weather_service_check_push_stale(
+        (uint32_t)pdTICKS_TO_MS(xTaskGetTickCount()));
     bool net_ready = wifi_manager_is_network_ready();
     if (!net_ready || !mbedtls_time_source_is_valid()) {
       s_last_wifi_ready = false;
@@ -1129,6 +1222,11 @@ static void weather_task(void* argument) {
       s_ip_loc_done = false;
       s_ip_loc_attempts = 0;
       next_attempt = now;
+    }
+
+    if (weather_service_is_push_fresh((uint32_t)now)) {
+      vTaskDelay(pdMS_TO_TICKS(5000));
+      continue;
     }
 
     if ((int32_t)(now - next_attempt) < 0) {
@@ -1172,11 +1270,12 @@ bool weather_service_start(void) {
     return true;
   }
 
+  weather_mutex_init();
   s_dns_sem = xSemaphoreCreateBinary();
   s_conn.connected_sem = xSemaphoreCreateBinary();
   s_conn.rx_sem = xSemaphoreCreateBinary();
-  if (s_dns_sem == NULL || s_conn.connected_sem == NULL ||
-      s_conn.rx_sem == NULL) {
+  if (s_weather_mutex == NULL || s_dns_sem == NULL ||
+      s_conn.connected_sem == NULL || s_conn.rx_sem == NULL) {
     if (s_dns_sem != NULL) {
       vSemaphoreDelete(s_dns_sem);
     }
@@ -1215,6 +1314,40 @@ bool weather_service_start(void) {
 
 #else /* PICO_ON_DEVICE */
 
+static void weather_commit_push(const WeatherData* data) {
+  system_state_update_weather(data);
+}
+
 bool weather_service_start(void) { return false; }
 
+bool weather_service_is_push_fresh(uint32_t now_ticks) {
+  (void)now_ticks;
+  return false;
+}
+
+void weather_service_check_push_stale(uint32_t now_ms) { (void)now_ms; }
+
 #endif /* PICO_ON_DEVICE */
+
+bool weather_service_feed_push(const char* city, const char* weather,
+                               int temperature, uint32_t ts) {
+  if (city == NULL || weather == NULL || ts == 0u ||
+      weather_text_is_empty(city) || weather_text_is_empty(weather) ||
+      temperature < -80 || temperature > 70) {
+    return false;
+  }
+
+  WeatherData data;
+  memset(&data, 0, sizeof(data));
+  weather_copy_trimmed(data.city, sizeof(data.city), city);
+  weather_copy_trimmed(data.weather, sizeof(data.weather), weather);
+  if (data.city[0] == '\0' || data.weather[0] == '\0') {
+    return false;
+  }
+  data.temperature = temperature;
+  data.is_stale = false;
+  data.valid = true;
+
+  weather_commit_push(&data);
+  return true;
+}

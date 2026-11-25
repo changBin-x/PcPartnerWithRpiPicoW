@@ -118,12 +118,15 @@ add_executable(test_ntp_service
     ../src/services/ntp_service.c
 )
 
+find_package(Threads REQUIRED)
+
 # --------------------------------------------------- 网络：天气响应解析
 add_executable(test_weather_service
     test_weather_service.c
     ../src/services/weather_service.c
+    ../src/state/system_state.c
 )
-target_link_libraries(test_weather_service cjson_lib)
+target_link_libraries(test_weather_service Threads::Threads cjson_lib)
 
 # ============================================================
 # 后续任务的测试目标请追加到本行之前，并在下面补 add_test。
@@ -196,7 +199,6 @@ target_include_directories(test_pipeline_e2e PRIVATE
 )
 
 # 状态机在设备端用 FreeRTOS 互斥量，宿主端用 pthread，故需链接线程库。
-find_package(Threads REQUIRED)
 target_link_libraries(test_pipeline_e2e PRIVATE Threads::Threads cjson_lib)
 
 add_test(NAME pipeline_e2e COMMAND test_pipeline_e2e)

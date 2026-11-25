@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "system_state.h"
+
 static void expect_body(char* response, const char* expected) {
   size_t length = strlen(response);
   size_t body_length = 0;
@@ -117,6 +119,58 @@ int main(void) {
   /* IP JSON 带尾部非空垃圾应被 cJSON_ParseWithOpts 拒绝 */
   assert(!weather_service_parse_ip_json(
       "{\"status\":\"1\",\"adcode\":\"110105\"}\r\n0\r\n\r\n", adcode, sizeof(adcode)));
+
+  /* 主机天气推送测试 */
+  system_state_init();
+  assert(weather_service_feed_push("扬州", "雾", 9, 1764000000u));
+  SystemSnapshot snap;
+  system_state_get_snapshot(&snap);
+  assert(snap.weather.valid);
+  assert(!snap.weather.is_stale);
+  assert(strcmp(snap.weather.city, "扬州") == 0);
+  assert(strcmp(snap.weather.weather, "雾") == 0);
+  assert(snap.weather.temperature == 9);
+
+  /* 非法推送参数应被拒绝且不覆盖已有有效状态 */
+  assert(!weather_service_feed_push("", "晴", 20, 1764000000u));
+  assert(!weather_service_feed_push("扬州", "", 20, 1764000000u));
+  assert(!weather_service_feed_push(NULL, "晴", 20, 1764000000u));
+  assert(!weather_service_feed_push("扬州", NULL, 20, 1764000000u));
+  assert(!weather_service_feed_push("扬州", "晴", 20, 0u));
+  assert(!weather_service_feed_push("扬州", "晴", -81, 1764000000u));
+  assert(!weather_service_feed_push("扬州", "晴", 100, 1764000000u));
+  assert(!weather_service_feed_push("  \t ", "晴", 20, 1764000000u));
+  assert(!weather_service_feed_push("扬州", " \r\n", 20, 1764000000u));
+  assert(!weather_service_is_push_fresh(0u));
+  weather_service_check_push_stale(0u);
+  system_state_get_snapshot(&snap);
+  assert(strcmp(snap.weather.city, "扬州") == 0);
+  assert(snap.weather.temperature == 9);
+
+  /* 首尾空白裁剪、温度边界值 (-80 / 70) 与新推送清除 is_stale。 */
+  assert(weather_service_feed_push(" 扬州 ", " 多云\t", 12, 1764000001u));
+  system_state_get_snapshot(&snap);
+  assert(strcmp(snap.weather.city, "扬州") == 0);
+  assert(strcmp(snap.weather.weather, "多云") == 0);
+  assert(snap.weather.temperature == 12);
+
+  assert(weather_service_feed_push("漠河", "暴雪", -80, 1764000002u));
+  system_state_get_snapshot(&snap);
+  assert(snap.weather.temperature == -80);
+
+  assert(weather_service_feed_push("吐鲁番", "晴", 70, 1764000003u));
+  system_state_get_snapshot(&snap);
+  assert(snap.weather.temperature == 70);
+
+  system_state_update_weather(&(WeatherData){.city = "旧城",
+                                             .weather = "阴",
+                                             .temperature = 5,
+                                             .is_stale = true,
+                                             .valid = true});
+  assert(weather_service_feed_push("扬州", "晴", 18, 1764000004u));
+  system_state_get_snapshot(&snap);
+  assert(snap.weather.valid);
+  assert(!snap.weather.is_stale);
 
   printf("test_weather_service PASS\n");
   return 0;
