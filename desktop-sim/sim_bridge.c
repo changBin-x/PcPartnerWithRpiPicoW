@@ -8,6 +8,8 @@
  *   3. 用本机墙钟代替 NTP / 用注入数据代替高德 HTTPS 天气（界面口径不变）。
  */
 
+#include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -15,6 +17,7 @@
 #include <windows.h>
 
 #include "asset_store.h"
+#include "cJSON.h"
 #include "lunar_service.h"
 #include "metrics_parser.h"
 #include "ntp_service.h"
@@ -245,3 +248,193 @@ SIM_EXPORT const unsigned char* sim_render_frame_mode(int mode) {
 
 SIM_EXPORT long long sim_stat_packets(void) { return s_fed_packets; }
 SIM_EXPORT long long sim_stat_invalid(void) { return s_invalid_packets; }
+
+/**
+ * @brief 校验字符串是否为非空合法 UTF-8 且不含 ASCII 控制字符。
+ *
+ * 拒绝孤立续字节、过长编码、代理区码位 (U+D800..U+DFFF)、越界码位
+ * (> U+10FFFF)、截断多字节序列以及 < 0x20 或 0x7F 的控制字符。
+ *
+ * @param s         待校验的以 NUL 结尾的字节串。
+ * @param max_bytes 允许的最大字节长度（不含结尾 NUL）。
+ * @return 合法返回 true，否则返回 false。
+ */
+static bool sim_valid_utf8_text(const char* s, size_t max_bytes) {
+  if (s == NULL || s[0] == '\0') {
+    return false;
+  }
+  const size_t len = strlen(s);
+  if (len > max_bytes) {
+    return false;
+  }
+  size_t i = 0u;
+  while (i < len) {
+    const unsigned char b0 = (unsigned char)s[i];
+    if (b0 < 0x80u) {
+      if (b0 < 0x20u || b0 == 0x7Fu) {
+        return false;
+      }
+      i += 1u;
+    } else if ((b0 & 0xE0u) == 0xC0u) {
+      if (b0 < 0xC2u || i + 1u >= len) {
+        return false;
+      }
+      const unsigned char b1 = (unsigned char)s[i + 1u];
+      if ((b1 & 0xC0u) != 0x80u) {
+        return false;
+      }
+      i += 2u;
+    } else if ((b0 & 0xF0u) == 0xE0u) {
+      if (i + 2u >= len) {
+        return false;
+      }
+      const unsigned char b1 = (unsigned char)s[i + 1u];
+      const unsigned char b2 = (unsigned char)s[i + 2u];
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+        return false;
+      }
+      if ((b0 == 0xE0u && b1 < 0xA0u) || (b0 == 0xEDu && b1 >= 0xA0u)) {
+        return false;
+      }
+      i += 3u;
+    } else if ((b0 & 0xF8u) == 0xF0u) {
+      if (b0 > 0xF4u || i + 3u >= len) {
+        return false;
+      }
+      const unsigned char b1 = (unsigned char)s[i + 1u];
+      const unsigned char b2 = (unsigned char)s[i + 2u];
+      const unsigned char b3 = (unsigned char)s[i + 3u];
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u ||
+          (b3 & 0xC0u) != 0x80u) {
+        return false;
+      }
+      if ((b0 == 0xF0u && b1 < 0x90u) || (b0 == 0xF4u && b1 > 0x8Fu)) {
+        return false;
+      }
+      i += 4u;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * @brief 喂入主机天气推送快照，直接更新系统状态机。
+ *
+ * @param city        城市名称（UTF-8，1..24 字节）。
+ * @param weather     天气现象（UTF-8，1..24 字节）。
+ * @param temperature 温度摄氏度，合法范围 [-80, 70]。
+ * @param ts          Unix 时间戳，必须非零。
+ * @return 成功返回 0；任一参数非法返回 -1。
+ */
+SIM_EXPORT int sim_feed_weather_push(const char* city, const char* weather,
+                                     int temperature, unsigned int ts) {
+  if (!sim_valid_utf8_text(city, 24u) ||
+      !sim_valid_utf8_text(weather, 24u) || ts == 0u ||
+      temperature < -80 || temperature > 70) {
+    return -1;
+  }
+  WeatherData data;
+  memset(&data, 0, sizeof(data));
+  snprintf(data.city, sizeof(data.city), "%s", city);
+  snprintf(data.weather, sizeof(data.weather), "%s", weather);
+  data.temperature = temperature;
+  data.is_stale = false;
+  data.valid = true;
+  system_state_update_weather(&data);
+  return 0;
+}
+
+/**
+ * @brief 喂入 CTL 控制 JSON（支持 theme / wx / probe 指令）。
+ *
+ * @param json   指向 JSON 字节缓冲区的指针。
+ * @param length 缓冲区字节长度。
+ * @return 0 成功；-1 空指针或零长度；-2 非法 JSON、非对象或尾部有非空白字符；
+ *         -3 缺少字符串字段 c；-4 theme id 非法；-5 wx 字段非法；-6 未知指令。
+ */
+SIM_EXPORT int sim_feed_ctl_json(const char* json, unsigned int length) {
+  if (json == NULL || length == 0u) {
+    return -1;
+  }
+  const char* parse_end = NULL;
+  cJSON* root = cJSON_ParseWithLengthOpts(json, (size_t)length, &parse_end, 0);
+  if (root == NULL || !cJSON_IsObject(root) || parse_end == NULL ||
+      parse_end < json || parse_end > json + length) {
+    cJSON_Delete(root);
+    return -2;
+  }
+  for (const char* p = parse_end; p < json + length; ++p) {
+    if (*p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+      cJSON_Delete(root);
+      return -2;
+    }
+  }
+  const cJSON* cmd = cJSON_GetObjectItemCaseSensitive(root, "c");
+  if (!cJSON_IsString(cmd) || cmd->valuestring == NULL) {
+    cJSON_Delete(root);
+    return -3;
+  }
+  int rc = 0;
+  if (strcmp(cmd->valuestring, "theme") == 0) {
+    const cJSON* id = cJSON_GetObjectItemCaseSensitive(root, "id");
+    if (!cJSON_IsNumber(id) || !isfinite(id->valuedouble) ||
+        id->valuedouble < 0.0 || id->valuedouble >= (double)kThemeCount ||
+        (double)(int)id->valuedouble != id->valuedouble) {
+      rc = -4;
+    } else {
+      system_state_set_theme((UiThemeId)(int)id->valuedouble);
+    }
+  } else if (strcmp(cmd->valuestring, "wx") == 0) {
+    const cJSON* t = cJSON_GetObjectItemCaseSensitive(root, "t");
+    const cJSON* wt = cJSON_GetObjectItemCaseSensitive(root, "wt");
+    const cJSON* city = cJSON_GetObjectItemCaseSensitive(root, "city");
+    const cJSON* ts = cJSON_GetObjectItemCaseSensitive(root, "ts");
+    if (!cJSON_IsNumber(t) || !isfinite(t->valuedouble) ||
+        t->valuedouble < -80.0 || t->valuedouble > 70.0 ||
+        !cJSON_IsString(wt) || !sim_valid_utf8_text(wt->valuestring, 24u) ||
+        !cJSON_IsString(city) ||
+        !sim_valid_utf8_text(city->valuestring, 24u) ||
+        !cJSON_IsNumber(ts) || !isfinite(ts->valuedouble) ||
+        ts->valuedouble < 1.0 || ts->valuedouble > 4294967295.0 ||
+        (double)(uint32_t)ts->valuedouble != ts->valuedouble) {
+      rc = -5;
+    } else {
+      const double tv = t->valuedouble;
+      const int temp_i = (int)(tv >= 0.0 ? tv + 0.5 : tv - 0.5);
+      rc = sim_feed_weather_push(city->valuestring, wt->valuestring, temp_i,
+                                 (unsigned int)(uint32_t)ts->valuedouble);
+    }
+  } else if (strcmp(cmd->valuestring, "probe") == 0) {
+    rc = 0;
+  } else {
+    rc = -6;
+  }
+  cJSON_Delete(root);
+  return rc;
+}
+
+/**
+ * @brief 生成当前状态的 HBEAT JSON 字符串。
+ *
+ * @param out 输出字符缓冲区。
+ * @param cap 输出缓冲区容量（字节，含结尾 NUL）。
+ * @return 写入长度（不含结尾 NUL）；指针为空、容量不足或格式化失败返回 -1。
+ */
+SIM_EXPORT int sim_poll_heartbeat(char* out, unsigned int cap) {
+  if (out == NULL || cap == 0u) {
+    return -1;
+  }
+  SystemSnapshot snap;
+  system_state_get_snapshot(&snap);
+  const int mode = snap.wifi_connected ? 1 : 2;
+  int n = snprintf(
+      out, (size_t)cap,
+      "{\"hb\":1,\"th\":%d,\"fw\":\"1.5.0-sim\",\"rssi\":-55,\"mode\":%d}",
+      (int)snap.theme_id, mode);
+  if (n < 0 || (unsigned int)n >= cap) {
+    return -1;
+  }
+  return n;
+}
