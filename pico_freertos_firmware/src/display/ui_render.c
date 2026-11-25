@@ -636,7 +636,7 @@ static void scope_row(const UiSurface* s, int y, const char* tag, float value,
   gfx_stroke(s, 52, y + 4, 72, 36, p->line);
   /* 波形：真实历史采样点连折线（每 2 秒取 1 点共 12 点 ≈ 24 秒趋势），
    * 从旧到新、从左到右；无历史/无包时退化为当前值定振幅的锯齿占位。 */
-  int16_t points[14];
+  int16_t points[24];
   const int center = y + 22;
   int drawn = 0;
   if (history != NULL && history_valid && valid) {
