@@ -158,6 +158,15 @@ add_test(NAME wifi_manager    COMMAND test_wifi_manager)
 add_test(NAME ntp_service     COMMAND test_ntp_service)
 add_test(NAME weather_service COMMAND test_weather_service)
 
+# --------------------------------------------------- 控制包解析（纯逻辑）
+add_executable(test_udp_control
+    test_udp_control.c
+    ../src/network/udp_control.c
+)
+target_link_libraries(test_udp_control cjson_lib)
+
+add_test(NAME udp_control COMMAND test_udp_control)
+
 # ------------------------------- 端到端：真实报文字节 → 状态机 → 渲染成图
 add_executable(test_pipeline_e2e
     test_pipeline_e2e.c
