@@ -45,6 +45,7 @@ static const uint32_t kBackoffDelaysMs[kWifiBackoffCount] = {
 /* 任务之间只通过这个标志交流连接状态；bool 在 Cortex-M0+ 上是原子访问。 */
 static volatile bool s_connected = false;
 static volatile bool s_network_ready = false;
+static volatile bool s_ap_active = false;
 #ifdef PICO_ON_DEVICE
 /* 通过 volatile 指针读取 SSID，避免编译器在 SSID 为空字符串时把
  * 后面的 CYW43 初始化与重连代码整段做常量折叠掉；当前未配置 Wi-Fi
@@ -66,6 +67,8 @@ uint32_t wifi_manager_backoff_delay_ms(int attempt) {
 bool wifi_manager_is_connected(void) { return s_connected; }
 
 bool wifi_manager_is_network_ready(void) { return s_network_ready; }
+
+bool wifi_manager_is_ap_active(void) { return s_ap_active; }
 
 #ifdef PICO_ON_DEVICE
 
@@ -161,12 +164,24 @@ static void wifi_manager_task(void* argument) {
   }
 }
 
+int wifi_manager_get_rssi(void) {
+  if (!s_connected) {
+    return 0;
+  }
+  int32_t rssi = 0;
+  if (cyw43_wifi_get_rssi(&cyw43_state, &rssi) == 0) {
+    return (int)rssi;
+  }
+  return 0;
+}
+
 bool wifi_manager_start(void) {
   if (s_started) {
     return true;
   }
   s_connected = false;
   s_network_ready = false;
+  s_ap_active = false;
   system_state_set_wifi_status(false);
   TaskHandle_t task = NULL;
   BaseType_t created =
@@ -184,6 +199,8 @@ bool wifi_manager_start(void) {
 }
 
 #else /* PICO_ON_DEVICE */
+
+int wifi_manager_get_rssi(void) { return 0; }
 
 bool wifi_manager_start(void) { return false; }
 

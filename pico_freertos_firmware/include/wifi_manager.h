@@ -20,4 +20,12 @@ bool wifi_manager_is_connected(void);
  * 才能调用 lwIP API；未配置 SSID 时会一直为 false。 */
 bool wifi_manager_is_network_ready(void);
 
+/* SoftAP 配网热点是否处于激活状态。
+ * UDP 监听任务在网络就绪或 SoftAP 激活任一条件满足时即可绑定 8765 端口。 */
+bool wifi_manager_is_ap_active(void);
+
+/* 读取当前 STA 模式的 Wi-Fi 信号强度（dBm）。
+ * 未连接或宿主构建下返回 0。 */
+int wifi_manager_get_rssi(void);
+
 #endif /* PICO_FREERTOS_FIRMWARE_INCLUDE_WIFI_MANAGER_H_ */
