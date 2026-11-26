@@ -269,6 +269,21 @@ def _int_in_range(value: Any, minimum: int, maximum: int) -> Optional[int]:
     return None
 
 
+def _truncate_utf8(text: Any, max_bytes: int = 24) -> str:
+    """按 UTF-8 字符边界把文本截断到不超过 ``max_bytes`` 字节。"""
+    raw = str(text or "")
+    encoded = raw.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return raw
+    trimmed = encoded[:max_bytes]
+    while trimmed:
+        try:
+            return trimmed.decode("utf-8")
+        except UnicodeDecodeError:
+            trimmed = trimmed[:-1]
+    return ""
+
+
 def _normalize_prv_command(command: Any) -> dict[str, Any]:
     """校验并规范化 PRV 配网命令。
 
@@ -517,8 +532,8 @@ class DeviceLink:
     def send_weather(self, snap: "WeatherSnapshot") -> None:
         """向设备下发一帧天气快照。
 
-        温度按固件 ``parse_temperature`` 的同一规则四舍五入为整数：
-        正数加 0.5 取整、负数减 0.5 取整，保证 9.4 ℃ 显示为 9。
+        温度按 ``int(round(temperature))`` 取整；``wt`` 与 ``city`` 按 UTF-8
+        字节边界截断到 24 字节以内，满足固件 ``udp_control.c`` 字段上限。
 
         Args:
             snap: 已完成词条翻译与字库校验的天气快照。
@@ -535,8 +550,8 @@ class DeviceLink:
         payload = {
             "c": "wx",
             "t": rounded,
-            "wt": snap.weather,
-            "city": snap.city,
+            "wt": _truncate_utf8(snap.weather, 24),
+            "city": _truncate_utf8(snap.city, 24),
             "ts": int(snap.ts),
         }
         self._send_payload(payload)

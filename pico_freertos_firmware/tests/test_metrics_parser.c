@@ -254,6 +254,31 @@ int main(void) {
     assert(parser.last_seq == 3U);
   }
 
+  /* 9. 会话超时恢复：UINT32_MAX 大序号在离线 3 秒后可重置基线并接受 seq=0。 */
+  {
+    const char* max_seq_json =
+        "{\"v\":2,\"seq\":4294967295,\"ts\":1700000010,\"cpu\":10.0,"
+        "\"gpu\":null,\"ram\":50.0,\"rx\":0.0,\"tx\":0.0," LABELS "}";
+    const char* restart_json =
+        "{\"v\":2,\"seq\":0,\"ts\":1700000014,\"cpu\":12.0,"
+        "\"gpu\":null,\"ram\":51.0,\"rx\":0.1,\"tx\":0.2," LABELS "}";
+
+    result = parse_cstr(&parser, max_seq_json, &data);
+    assert(result == kMetricsParseOk);
+    assert(parse_cstr(&parser, restart_json, &data) == kMetricsErrStaleSeq);
+
+    /* 回绕边界前：4294965000 -> 500 仅经过 2796 ms，尚未超时。 */
+    assert(!metrics_parser_maybe_expire_session(&parser, true, 500U, 4294965000U,
+                                               3000U));
+    assert(parse_cstr(&parser, restart_json, &data) == kMetricsErrStaleSeq);
+
+    /* 回绕后超过 3000 ms（4294965000 -> 1000 共 3296 ms），应重置会话。 */
+    assert(metrics_parser_maybe_expire_session(&parser, true, 1000U, 4294965000U,
+                                               3000U));
+    assert(parse_cstr(&parser, restart_json, &data) == kMetricsParseOk);
+    assert(data.seq == 0U);
+  }
+
   printf("PASS: test_metrics_parser\n");
   return 0;
 }

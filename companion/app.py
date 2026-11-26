@@ -663,7 +663,7 @@ class CompanionDaemon:
             except (OSError, RuntimeError):
                 online = False
             tray = self._tray
-            if tray is not None:
+            if tray is not None and online != was_online:
                 tray.set_online(online)
             if online and not was_online:
                 # 恢复在线后重新下发持久化的主题，兑现“离线也能切换主题”。

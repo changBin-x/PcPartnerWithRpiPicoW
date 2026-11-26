@@ -87,10 +87,21 @@ typedef struct {
 static QueueHandle_t s_queue = NULL;
 static struct udp_pcb* volatile s_pcb = NULL;
 static MetricsParser s_parser;
+static bool s_metrics_session_active = false;
+static uint32_t s_last_metrics_ms = 0u;
 static HeartbeatState s_heartbeat;
 static bool s_started = false;
 static volatile uint32_t s_dropped_packets = 0;
 static uint32_t s_invalid_packets = 0;
+
+/** @brief 清零静态包缓冲中的敏感载荷（防止 SoftAP 配网密码驻留内存）。 */
+static void wipe_packet_data(UdpPacket* pkt) {
+  volatile uint8_t* p = pkt->data;
+  for (size_t i = 0u; i < sizeof(pkt->data); ++i) {
+    p[i] = 0u;
+  }
+  pkt->length = 0u;
+}
 
 /* 回调在 tcpip 线程运行：复制到队列即返回，解析放到任务里做。 */
 static void udp_listener_receive(void* argument, struct udp_pcb* pcb,
@@ -146,17 +157,27 @@ static void udp_listener_maybe_send_heartbeat(bool force_probe) {
 
 /* 两段式收包分流：指标 -> SoftAP 配网 -> CTL 控制；仅 probe 包返回 true。 */
 static bool udp_listener_handle_packet(const UdpPacket* packet) {
+  const TickType_t now_tick = xTaskGetTickCount();
+  const uint32_t now_ms = (uint32_t)(now_tick * portTICK_PERIOD_MS);
+  if (metrics_parser_maybe_expire_session(&s_parser, s_metrics_session_active,
+                                          now_ms, s_last_metrics_ms, 3000u)) {
+    s_metrics_session_active = false;
+  }
+
   PcMetricsData metrics;
   MetricsParseResult metrics_result = metrics_parser_parse(
       &s_parser, (const char*)packet->data, packet->length, &metrics);
   if (metrics_result == kMetricsParseOk) {
-    system_state_update_metrics(&metrics, xTaskGetTickCount());
+    s_metrics_session_active = true;
+    s_last_metrics_ms = now_ms;
+    system_state_update_metrics(&metrics, now_tick);
     return false;
   }
 
   if (softap_portal_is_active() &&
       softap_portal_handle_udp((const char*)packet->data, packet->length,
                                packet->src_ip_be, packet->src_port)) {
+    wipe_packet_data(packet);
     return false;
   }
 

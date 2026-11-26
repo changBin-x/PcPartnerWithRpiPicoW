@@ -3,12 +3,13 @@
  * @brief v2 渲染层：五套主题 × 两种页面，共 10 屏，全部按 128×160 像素直接
  *        排版，配色与版式取自设计稿 `screen_designs_5styles_dual_pages.html`。
  *
- * 渲染模型沿用 v1：屏幕切成 10 条 16 行的水平条带，脏矩形只触发其覆盖到的
- * 条带重绘；每一片都重画整幅画面，绘图函数按条带 `origin_y` 自行裁剪。
+ * 渲染模型采用 10 条 16 行的水平条带双缓冲流式刷屏：仅当快照内容实际
+ * 发生变化时触发条带重绘，绘图函数按条带 `origin_y` 自行裁剪。
  */
 
 #include "ui_render.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -208,7 +209,20 @@ static void format_percent1(float value, bool valid, char* out, size_t size) {
     snprintf(out, size, "--.-");
     return;
   }
-  snprintf(out, size, "%d.%d", (int)value, (int)((value - (int)value) * 10));
+  float clamped = isfinite(value) ? value : 0.0f;
+  if (clamped < 0.0f) {
+    clamped = 0.0f;
+  } else if (clamped > 100.0f) {
+    clamped = 100.0f;
+  }
+  const int whole = (int)clamped;
+  int tenths = (int)((clamped - (float)whole) * 10.0f);
+  if (tenths < 0) {
+    tenths = 0;
+  } else if (tenths > 9) {
+    tenths = 9;
+  }
+  snprintf(out, size, "%d.%d", whole, tenths);
 }
 
 /** @brief 网速，形如 "1.2兆/秒"；两列并排的窄行要求不带空格。 */
@@ -217,16 +231,26 @@ static void format_rate(float mbps, bool valid, char* out, size_t size) {
     snprintf(out, size, "--兆/秒");
     return;
   }
-  int whole = (int)mbps;
-  if (whole > 999) {
-    whole = 999; /* 物理上不可能，但对抗性数据不能让两列叠字。 */
+  float clamped = isfinite(mbps) ? mbps : 0.0f;
+  if (clamped < 0.0f) {
+    clamped = 0.0f;
+  } else if (clamped > 999.0f) {
+    /* 先钳位再转 int，避免 FLT_MAX 触发 C 未定义行为与两列叠字。 */
+    clamped = 999.0f;
   }
+  const int whole = (int)clamped;
   if (whole >= 10) {
     /* 两位以上不再带小数：两列 16 px 前缀 + 24 px 单位，窄行只放得下 50 px。 */
     snprintf(out, size, "%d兆/秒", whole);
     return;
   }
-  snprintf(out, size, "%d.%d兆/秒", whole, (int)((mbps - whole) * 10));
+  int tenths = (int)((clamped - (float)whole) * 10.0f);
+  if (tenths < 0) {
+    tenths = 0;
+  } else if (tenths > 9) {
+    tenths = 9;
+  }
+  snprintf(out, size, "%d.%d兆/秒", whole, tenths);
 }
 
 /* ------------------------------------------------------- 流派一：瑞士大字阶 */

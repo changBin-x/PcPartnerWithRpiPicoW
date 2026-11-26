@@ -282,7 +282,7 @@ def main(argv=None):
     parser.add_argument("--ascii-font", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument(
-        "--cjk-index", type=int, default=0, help="TTC 字面序号，默认 0"
+        "--cjk-index", type=int, default=2, help="TTC 字面序号，SC 默认 2"
     )
     parser.add_argument("--dump", help="CJK character to dump")
     parser.add_argument("--dump-ascii", help="ASCII character to dump")

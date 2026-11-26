@@ -20,10 +20,9 @@
 
 这是一个「主机采集 + 单片机显示」的局域网小项目：
 
-- 主机端（`pc_metrics/`）用 Python 与 psutil 采集指标，稳态约每秒向所在子网的定向广播地址发送一个不超过 512 字节的 JSON 数据包（UDP 8765）。
+- 主机端（`pc_metrics/`）用 Python 与 psutil 采集指标，稳态约每秒向所在子网的定向广播地址发送一个不超过 512 字节的 JSON 数据包（UDP 8765）。桌面伴侣仅在本机回环 `127.0.0.1` 上开放随机 Bearer Token HTTP IPC，不对局域网开放入站端口。
 - Pico 端使用 C + FreeRTOS 固件（`pico_freertos_firmware/`）接收指标并驱动 TFT 屏幕；没有指标时显示时钟、农历和天气。`pico/` 只保留本地密钥配置（见 [`pico/README.md`](pico/README.md)）。
-- 主机端不开放任何 TCP/HTTP 端口，也不依赖云服务；数据只在本机所在广播域内传播。
-- 界面预览来自 Pico W + ST7735S 实机。当前主机侧 98 项单元测试在 Linux + Python 3.12.3（含 Jetson Orin）上通过，C 固件另有宿主测试；Windows 路径未实跑。
+- 界面预览来自 Pico W + ST7735S 实机。当前仓库宿主侧已覆盖 239 项 Python `unittest` 与 21 项 C 固件宿主 `ctest`。
 
 > **Pico 端实现是 C + FreeRTOS 固件**，位于 [`pico_freertos_firmware/`](pico_freertos_firmware/README.md)：只读资源在 `assets/`；采用 pico-sdk + FreeRTOS SMP 双核（Core 0 跑网络、Core 1 独占刷屏），带硬件看门狗与串口诊断。ST7735S 驱动采用 10 MHz SPI 时钟并实现独立的 CS 周期同步控制，已在真实 Pico W + ST7735S 上完成时钟模式与仪表盘模式的连续运行，并通过 RTSP 画面回传核验；该记录不等同于整机验收结论。详细说明见该目录的 README。
 
@@ -56,7 +55,9 @@
 
 - 电脑指标停止约 3 秒后自动切换到时钟模式；重新收到指标后立即回到仪表盘。
 - 指标包严格校验（字段集合、数值范围、协议版本、重复/过期序号、JSON 合法性），非法包直接丢弃。
-- 屏幕在时间秒数变化时立即重绘（兜底 1 秒），并且只刷新发生变化的区域，避免整屏闪烁。
+- 屏幕每秒随快照内容变化触发 16 行双缓冲条带流式重绘（绘图函数按条带裁剪），避免分配整屏 40 KB 帧缓冲。
+- 配网与安全说明：通过桌面伴侣（USB CDC / SoftAP）下发的 Wi‑Fi 凭据写入 RP2040 QSPI Flash 独立扇区（Sector 510）；RP2040 外挂 QSPI 硬件本身无片上加密熔丝，可通过 BOOTSEL 物理读出，请仅在可信环境中部署设备。
+- 颜色令牌定义在 `pico_freertos_firmware/src/display/ui_theme.c`（5 套主题 `0..4`）。
 - 主循环异常时显示 `APP ERROR` 错误页并在 2 秒后软重启；错误页复用已初始化的屏幕，不会重复初始化面板。异常文本不会写入串口（最多输出异常类型名），避免泄露可能包含的密钥。
 - 主循环每拍喂一次硬件看门狗（RP2040 上限 8388 ms，实际设为 8000 ms；端口不支持时降级为不启用并打印 `Pico WDT error`）；绘屏或网络路径卡死超过 8 秒时设备自动复位，串口会打印重启原因 `Pico reset cause: <code>`。
 - Wi‑Fi 断开后自动重连（重试间隔 1、3、10、30 秒）；重连成功后重建 UDP 监听套接字，避免旧 lwIP 套接字失效导致指标中断。

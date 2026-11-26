@@ -391,6 +391,17 @@ static void test_font_fallback_on_ascii_only_tier(void) {
   CHECK(ui_font_width(14, "中") == ui_font_width(14, "?"));
 }
 
+/** @brief 极端超大浮点网速（如 3e38）不得触发整数溢出或花屏。 */
+static void test_extreme_mbps_saturates_safely(void) {
+  SystemSnapshot snap;
+  fill_snapshot(&snap);
+  snap.ui_mode = kUiModeDashboard;
+  snap.metrics.rx_mbps = 3.0e38f;
+  snap.metrics.tx_mbps = -5.0f;
+  DisplayBackend backend = make_backend();
+  CHECK(ui_render_draw_frame(&backend, &snap));
+}
+
 int main(void) {
   if (!asset_store_init()) {
     fprintf(stderr, "资源初始化失败\n");
@@ -409,6 +420,7 @@ int main(void) {
   test_argument_validation();
   test_provision_screen_renders();
   test_font_fallback_on_ascii_only_tier();
+  test_extreme_mbps_saturates_safely();
   if (g_failures != 0) {
     fprintf(stderr, "%d 项失败\n", g_failures);
     return 1;

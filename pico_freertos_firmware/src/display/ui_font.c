@@ -1,6 +1,6 @@
 /**
  * @file ui_font.c
- * @brief v2 多字号字库渲染器：解析 `font_ui.bin`，按 4bpp 覆盖度把字画到条带。
+ * @brief v2 多字号字库渲染器：解析 `font_cn.bin`，按 4bpp 覆盖度把字画到条带。
  *
  * 字库格式（由 `tools/build_font_multi.py` 生成）：
  * 24 字节头 + 12 条 12 字节档位记录 + UTF-8 中文顺序表 + 各档 ASCII 块

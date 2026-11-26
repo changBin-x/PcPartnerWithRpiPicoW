@@ -698,6 +698,23 @@ class CompanionAppTests(unittest.TestCase):
         self.assertFalse(daemon.settings.autostart)
         setter.assert_not_called()
 
+    def test_watch_loop_only_updates_tray_on_online_transition(self) -> None:
+        """在线状态未变化时 watch_loop 不得重复重建托盘图标。"""
+        daemon = self._make_daemon()
+        fake_tray = SimpleNamespace(set_online=Mock())
+        daemon.attach_tray(fake_tray)
+        calls = 0
+
+        def wait_twice(_timeout: float) -> bool:
+            nonlocal calls
+            calls += 1
+            return calls > 3
+
+        with patch.object(daemon._stop_event, "wait", side_effect=wait_twice):
+            daemon.watch_loop()
+        # probe() 仅首次让 online 从 False 跃迁为 True，后续轮询保持在线不再重建图标。
+        fake_tray.set_online.assert_called_once_with(True)
+
 
 if __name__ == "__main__":
     unittest.main()

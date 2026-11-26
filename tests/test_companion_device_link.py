@@ -384,6 +384,21 @@ class DeviceLinkTests(unittest.TestCase):
                     expected_t,
                 )
 
+        # 超长中文城市/天气应按 UTF-8 边界截断到 <= 24 字节，防止固件整包拒收。
+        self.link.send_weather(
+            WeatherSnapshot(
+                city="乌鲁木齐市高新技术产业开发区",
+                weather="强雷阵雨伴短时冰雹大风",
+                temperature=15.0,
+                wmo_code=95,
+                compat_code=95,
+                ts=1764000000,
+            )
+        )
+        wx_sent = json.loads(sock.sent[-1][0].decode("utf-8"))
+        self.assertLessEqual(len(wx_sent["city"].encode("utf-8")), 24)
+        self.assertLessEqual(len(wx_sent["wt"].encode("utf-8")), 24)
+
         for invalid in (9, -1, True, "2", 1.5):
             with self.subTest(theme=invalid):
                 with self.assertRaises(ValueError):

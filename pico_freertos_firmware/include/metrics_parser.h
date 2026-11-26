@@ -24,6 +24,12 @@ typedef struct {
 
 /* 重置解析器状态；parser 为 NULL 时是安全的空操作。 */
 void metrics_parser_init(MetricsParser* parser);
+/* 若活跃会话已持续 offline_timeout_ms 无有效包（含 32 位 tick 回绕），
+ * 重置解析器序号基线以恢复重启会话或对抗性大序号阻塞，返回 true。 */
+bool metrics_parser_maybe_expire_session(MetricsParser* parser,
+                                         bool session_active, uint32_t now_ms,
+                                         uint32_t last_ok_ms,
+                                         uint32_t offline_timeout_ms);
 /* 解析一整条 UDP 报文：成功时把结果写入 out_data 并推进 last_seq；
  * 失败时 out_data 与解析器状态均保持不变。 */
 MetricsParseResult metrics_parser_parse(MetricsParser* parser,

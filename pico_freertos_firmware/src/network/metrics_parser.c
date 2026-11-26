@@ -152,6 +152,20 @@ void metrics_parser_init(MetricsParser* parser) {
   parser->has_last_seq = false;
 }
 
+bool metrics_parser_maybe_expire_session(MetricsParser* parser,
+                                         bool session_active, uint32_t now_ms,
+                                         uint32_t last_ok_ms,
+                                         uint32_t offline_timeout_ms) {
+  if ((parser == NULL) || !session_active) {
+    return false;
+  }
+  if ((uint32_t)(now_ms - last_ok_ms) < offline_timeout_ms) {
+    return false;
+  }
+  metrics_parser_init(parser);
+  return true;
+}
+
 MetricsParseResult metrics_parser_parse(MetricsParser* parser,
                                         const char* buffer, size_t length,
                                         PcMetricsData* out_data) {

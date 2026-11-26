@@ -249,6 +249,10 @@ static SemaphoreHandle_t s_portal_mutex = NULL;
 static ScanAp s_scan_aps[kScanMaxAps];
 static ScanAp s_scan_copy[kScanMaxAps];
 static int s_scan_count = 0;
+static int s_cached_scan_count = 0;
+static bool s_has_cached_scan = false;
+static TickType_t s_last_scan_tick = 0u;
+enum { kScanCacheCooldownMs = 5000u };
 
 /* 仅由 udp_listener_task 单任务调用，静态分配避免占用 512 字节任务栈。 */
 static char s_udp_resp[512];
@@ -393,34 +397,45 @@ static void format_scan_response(char* out, size_t cap) {
     (void)xSemaphoreTake(mtx, portMAX_DELAY);
   }
 
-  /* 若前一次扫描尚未完全退出，短暂等待以避免迟到回调撞入新表。 */
-  for (int i = 0; i < 10 && cyw43_wifi_scan_active(&cyw43_state); ++i) {
-    vTaskDelay(pdMS_TO_TICKS(100));
-  }
-
-  cyw43_arch_lwip_begin();
-  s_scan_count = 0;
-  cyw43_arch_lwip_end();
-
-  cyw43_wifi_scan_options_t opt = {0};
-  if (cyw43_wifi_scan(&cyw43_state, &opt, NULL, scan_cb) == 0) {
-    for (int i = 0; i < 20 && cyw43_wifi_scan_active(&cyw43_state); ++i) {
+  int count = 0;
+  const TickType_t now_tick = xTaskGetTickCount();
+  const bool cache_fresh =
+      s_has_cached_scan && ((uint32_t)(now_tick - s_last_scan_tick) <
+                            pdMS_TO_TICKS(kScanCacheCooldownMs));
+  if (cache_fresh) {
+    count = s_cached_scan_count;
+  } else {
+    /* 若前一次扫描尚未完全退出，短暂等待以避免迟到回调撞入新表。 */
+    for (int i = 0; i < 10 && cyw43_wifi_scan_active(&cyw43_state); ++i) {
       vTaskDelay(pdMS_TO_TICKS(100));
     }
-  }
 
-  int count = 0;
-  cyw43_arch_lwip_begin();
-  count = s_scan_count;
-  if (count > kScanMaxAps) {
-    count = kScanMaxAps;
-  }
-  if (count > 0) {
-    memcpy(s_scan_copy, s_scan_aps, (size_t)count * sizeof(ScanAp));
-  }
-  cyw43_arch_lwip_end();
+    cyw43_arch_lwip_begin();
+    s_scan_count = 0;
+    cyw43_arch_lwip_end();
 
-  sort_scan_aps_by_rssi_desc(s_scan_copy, count);
+    cyw43_wifi_scan_options_t opt = {0};
+    if (cyw43_wifi_scan(&cyw43_state, &opt, NULL, scan_cb) == 0) {
+      for (int i = 0; i < 20 && cyw43_wifi_scan_active(&cyw43_state); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+      }
+    }
+
+    cyw43_arch_lwip_begin();
+    count = s_scan_count;
+    if (count > kScanMaxAps) {
+      count = kScanMaxAps;
+    }
+    if (count > 0) {
+      memcpy(s_scan_copy, s_scan_aps, (size_t)count * sizeof(ScanAp));
+    }
+    cyw43_arch_lwip_end();
+
+    sort_scan_aps_by_rssi_desc(s_scan_copy, count);
+    s_cached_scan_count = count;
+    s_last_scan_tick = xTaskGetTickCount();
+    s_has_cached_scan = true;
+  }
 
   cJSON* root = cJSON_CreateObject();
   cJSON* arr = (root != NULL) ? cJSON_AddArrayToObject(root, "aps") : NULL;
@@ -489,6 +504,7 @@ bool softap_portal_start(void) {
   }
   ++s_session_gen;
   gen = s_session_gen;
+  s_has_cached_scan = false;
   softap_portal_logic_init(&s_portal, hex4, seed);
   snprintf(ap_ssid, sizeof(ap_ssid), "%s", s_portal.ap_ssid);
   snprintf(otp, sizeof(otp), "%s", s_portal.otp);

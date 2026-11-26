@@ -125,9 +125,11 @@ if (THEMES.length === 5) {
 /** 设备返回的配网错误码 → 用户可执行的中文提示。 */
 const PROVISION_ERRORS = {
   bad_otp: "配对码错误，请核对屏幕上的 6 位数字",
+  locked: "配对码错误次数过多，请长按设备按键重新进入配网模式",
   otp_locked: "配对码错误次数过多，请重新进入配网模式",
   bad_ssid: "Wi-Fi 名称无效",
   bad_psk: "Wi-Fi 密码无效（8–63 位）",
+  busy: "设备正在切换 Wi-Fi，请稍后再试",
   timeout: "等待设备响应超时",
   device_error: "设备返回错误，请重试"
 };
