@@ -3,9 +3,12 @@
 用法：
     python tools/gen_city_db.py
 
-数据集覆盖中国 34 个省级行政区与全部地级及以上城市，字段约定：
+数据集收录中国 34 个省级行政区与 353 个主要地级/直辖/特区/省直辖市中心经纬度（WGS84 坐标系），
+字段约定：
     - 省级单位：``p`` 全称、``short`` 简称、``cities`` 城市列表；
     - 城市：``c`` 简称、``full`` 全称、``lat`` 纬度、``lon`` 经度。
+
+输出固定为 UTF-8 编码与 LF 换行，保证 Windows 与 Linux 下生成结果逐字节一致。
 """
 
 from __future__ import annotations
@@ -296,6 +299,7 @@ def main() -> int:
     OUTPUT_PATH.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
+        newline="\n",
     )
     total = sum(len(item["cities"]) for item in payload["provinces"])
     print(f"OK: 生成 {OUTPUT_PATH}（{len(payload['provinces'])} 省级单位，{total} 城市）")
