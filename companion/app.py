@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import ctypes.wintypes
 import json
 import os
 import subprocess
@@ -69,8 +70,9 @@ _ERROR_ALREADY_EXISTS = 183
 _SW_RESTORE = 9
 # 合法主题编号集合（0..4，共 5 套）。
 _THEME_IDS = frozenset(range(5))
-# 守护进程向外暴露的全部 IPC 路由及允许的 HTTP 方法。
-_IPC_ROUTES: dict[str, frozenset[str]] = {
+# 守护进程向外暴露的全部 IPC 路由及允许的 HTTP 方法。构造
+# :class:`IpcServer` 时显式注入，不修改 ``companion.ipc`` 的模块级默认表。
+_DAEMON_ROUTES: dict[str, frozenset[str]] = {
     "/api/state": frozenset(("GET",)),
     "/api/status": frozenset(("GET",)),
     "/api/cities": frozenset(("GET",)),
@@ -89,18 +91,6 @@ _IPC_ROUTES: dict[str, frozenset[str]] = {
     "/api/window/show": frozenset(("POST",)),
     "/api/app/quit": frozenset(("POST",)),
 }
-
-
-def _register_ipc_routes() -> None:
-    """把守护进程路由登记到 IPC 服务的模块级白名单。
-
-    :class:`IpcServer` 用白名单拒绝未知路径，白名单保存在
-    :mod:`companion.ipc` 的模块级 ``_ROUTES`` 中。守护进程在构造时一次性
-    合并自身路由，避免在 ``ipc.py`` 与 ``app.py`` 之间维护两份分发表。
-    """
-    from . import ipc
-
-    ipc._ROUTES.update(_IPC_ROUTES)  # noqa: SLF001 - 路由表的唯一登记点
 
 
 def _kernel32() -> Any:
@@ -136,19 +126,19 @@ def acquire_single_instance(name: str = SINGLE_INSTANCE_MUTEX) -> Optional[int]:
     kernel32 = _kernel32()
     kernel32.CreateMutexW.argtypes = [
         ctypes.c_void_p,
-        ctypes.c_bool,
+        ctypes.wintypes.BOOL,
         ctypes.c_wchar_p,
     ]
-    kernel32.CreateMutexW.restype = ctypes.c_void_p
-    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-    kernel32.CloseHandle.restype = ctypes.c_bool
+    kernel32.CreateMutexW.restype = ctypes.wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+    kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
 
     handle = kernel32.CreateMutexW(None, False, name)
     error = ctypes.get_last_error()
     if not handle:
         raise OSError(error, f"CreateMutexW 失败：{name}")
     if error == _ERROR_ALREADY_EXISTS:
-        kernel32.CloseHandle(ctypes.c_void_p(handle))
+        kernel32.CloseHandle(ctypes.wintypes.HANDLE(handle))
         return None
     return int(handle)
 
@@ -166,17 +156,18 @@ def release_single_instance(handle: Optional[int]) -> None:
         kernel32 = _kernel32()
     except OSError:
         return
-    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-    kernel32.CloseHandle.restype = ctypes.c_bool
-    kernel32.CloseHandle(ctypes.c_void_p(handle))
+    kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+    kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
+    kernel32.CloseHandle(ctypes.wintypes.HANDLE(handle))
 
 
 def _bring_ui_to_foreground(pid: int) -> bool:
     """按进程 ID 查找可见顶层窗口并前置。
 
     64 位 Windows 的 ``HWND`` 与 ``LPARAM`` 都是指针宽度，必须声明为
-    ``ctypes.c_void_p``；``GetWindowThreadProcessId`` 返回 ``DWORD``，
-    声明为 ``c_ulong``，避免默认 ``int`` 在极端句柄下产生截断。
+    ``ctypes.wintypes.HWND`` / ``LPARAM``；``GetWindowThreadProcessId``
+    返回 ``DWORD``，声明为 ``ctypes.wintypes.DWORD``，避免默认 ``int``
+    在极端句柄下产生截断。
 
     Args:
         pid: 目标界面进程 ID。
@@ -191,28 +182,32 @@ def _bring_ui_to_foreground(pid: int) -> bool:
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     callback_type = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
-    enum_proc = callback_type(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    enum_proc = callback_type(
+        ctypes.wintypes.BOOL,
+        ctypes.wintypes.HWND,
+        ctypes.wintypes.LPARAM,
+    )
 
-    user32.EnumWindows.argtypes = [enum_proc, ctypes.c_void_p]
-    user32.EnumWindows.restype = ctypes.c_bool
+    user32.EnumWindows.argtypes = [enum_proc, ctypes.wintypes.LPARAM]
+    user32.EnumWindows.restype = ctypes.wintypes.BOOL
     user32.GetWindowThreadProcessId.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.wintypes.HWND,
+        ctypes.POINTER(ctypes.wintypes.DWORD),
     ]
-    user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
-    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
-    user32.IsWindowVisible.restype = ctypes.c_bool
-    user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    user32.ShowWindow.restype = ctypes.c_bool
-    user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
-    user32.SetForegroundWindow.restype = ctypes.c_bool
+    user32.GetWindowThreadProcessId.restype = ctypes.wintypes.DWORD
+    user32.IsWindowVisible.argtypes = [ctypes.wintypes.HWND]
+    user32.IsWindowVisible.restype = ctypes.wintypes.BOOL
+    user32.ShowWindow.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = ctypes.wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [ctypes.wintypes.HWND]
+    user32.SetForegroundWindow.restype = ctypes.wintypes.BOOL
 
     found = False
 
     def _on_window(hwnd: int, _lparam: int) -> bool:
         """枚举回调：命中目标进程的可见窗口后恢复并前置。"""
         nonlocal found
-        owner = ctypes.c_ulong()
+        owner = ctypes.wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
         if owner.value != pid:
             return True
@@ -304,9 +299,12 @@ def _remove_ipc_state() -> None:
 def _wake_existing_ui() -> bool:
     """通知已有守护进程打开或前置主窗口。
 
+    只有服务端明确返回 ``{"ok": true}`` 才视为唤醒成功：HTTP 401/404/500
+    等错误响应同样以 JSON 返回但 ``ok`` 为假，不能当作成功。
+
     Returns:
-        成功发出 ``/api/window/show`` 请求时返回 ``True``；状态文件不存在
-        或 IPC 暂不可用时返回 ``False``。
+        成功发出 ``/api/window/show`` 请求且服务端确认执行时返回 ``True``；
+        状态文件不存在、IPC 暂不可用或服务端返回非成功载荷时返回 ``False``。
     """
     state = _read_ipc_state()
     if state is None:
@@ -317,11 +315,11 @@ def _wake_existing_ui() -> bool:
         return False
     for _attempt in range(3):
         try:
-            client.post("/api/window/show", {})
+            result = client.post("/api/window/show", {})
         except (OSError, ValueError):
             time.sleep(0.2)
             continue
-        return True
+        return isinstance(result, dict) and bool(result.get("ok"))
     return False
 
 
@@ -406,9 +404,15 @@ class CompanionDaemon:
             autostart_setter: 自启动写入函数；``None`` 时使用注册表实现。
             ipc_server_factory: IPC 服务工厂，默认 :class:`IpcServer`。
         """
-        _register_ipc_routes()
-
         self._lock = threading.RLock()
+        # 设置读改写专用锁：校验、合并、落盘与读取目标快照在同一临界区完成。
+        self._settings_lock = threading.RLock()
+        # 主题下发串行化：锁内先确认目标主题仍是最新持久值，避免并发切换
+        # 时旧主题晚到覆盖新主题。
+        self._theme_send_lock = threading.Lock()
+        # 界面子进程拉起锁：与 _lock 分离，覆盖“检查 + Popen + 记录”全过程，
+        # 且不会在持有它期间执行设备 I/O。
+        self._ui_spawn_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._settings_path = (
             Path(settings_path) if settings_path is not None else default_settings_path()
@@ -441,7 +445,7 @@ class CompanionDaemon:
         self._configure_weather()
 
         factory = ipc_server_factory or IpcServer
-        self._ipc = factory(self._handle_request)
+        self._ipc = factory(self._handle_request, routes=_DAEMON_ROUTES)
         self._handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "/api/state": self._api_state,
             "/api/status": self._api_state,
@@ -511,17 +515,31 @@ class CompanionDaemon:
         self._started = True
 
     def stop(self) -> None:
-        """停止全部子系统并删除 IPC 状态文件；重复调用安全。"""
+        """停止全部子系统、回收界面子进程并删除 IPC 状态文件；重复调用安全。"""
         with self._lock:
             if self._stopped:
                 return
             self._stopped = True
         self._stop_event.set()
+        self._terminate_ui_process()
         self._ipc.stop()
         self._wx_svc.stop()
         self._metrics.stop()
         self._device.close()
         _remove_ipc_state()
+
+    def _terminate_ui_process(self) -> None:
+        """结束并回收界面子进程，避免关闭守护进程后留下孤儿窗口。
+
+        先在锁内取出并清空 ``_ui_process``，随后在不持锁的情况下执行
+        ``terminate`` + 限时 ``wait``；超时则升级为 ``kill``。阻塞等待期间
+        不持有任何锁，避免托盘或 IPC 线程被界面进程拖住。
+        """
+        with self._lock:
+            process = self._ui_process
+            self._ui_process = None
+        if process is not None:
+            self._terminate_process(process)
 
     def request_stop(self) -> None:
         """请求守护进程退出，供托盘「退出」与 ``/api/app/quit`` 调用。"""
@@ -537,48 +555,92 @@ class CompanionDaemon:
     def spawn_or_focus_ui(self) -> bool:
         """拉起界面子进程，或把已在运行的界面窗口前置。
 
+        整个“检查已存在进程 + 拉起新进程 + 记录句柄”过程由
+        ``_ui_spawn_lock`` 串行化，因此托盘连点与 ``/api/window/show``
+        并发调用最多只会创建一个界面进程。
+
         Returns:
-            成功拉起子进程或成功唤醒已有窗口时返回 ``True``。
+            ``True`` 表示界面进程已存在（已尝试前置）或成功拉起；``False``
+            仅表示子进程启动失败。窗口前置是否被操作系统接受不影响返回值，
+            因为界面进程本身已经可用。
         """
-        with self._lock:
-            process = self._ui_process
-        if process is not None and process.poll() is None:
-            _bring_ui_to_foreground(process.pid)
+        with self._ui_spawn_lock:
+            with self._lock:
+                process = self._ui_process
+            if process is not None and process.poll() is None:
+                _bring_ui_to_foreground(process.pid)
+                # 前置过程中进程可能被用户关闭；确认仍存活才复用。
+                if process.poll() is None:
+                    return True
+
+            env = dict(os.environ)
+            env["PCPARTNER_IPC_PORT"] = str(self._ipc.port)
+            env["PCPARTNER_IPC_TOKEN"] = self._ipc.token
+            if getattr(sys, "frozen", False):
+                command = [sys.executable, "--ui"]
+            else:
+                command = [sys.executable, "-m", "companion.app", "--ui"]
+            creationflags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                if os.name == "nt"
+                else 0
+            )
+            try:
+                process = subprocess.Popen(
+                    command,
+                    env=env,
+                    cwd=str(Path(__file__).resolve().parent.parent),
+                    creationflags=creationflags,
+                )
+            except OSError:
+                return False
+            with self._lock:
+                stopped = self._stopped
+                if not stopped:
+                    self._ui_process = process
+            if stopped:
+                # 拉起期间守护进程已开始退出：立即回收，避免留下孤儿进程。
+                self._terminate_process(process)
+                return False
             return True
 
-        env = dict(os.environ)
-        env["PCPARTNER_IPC_PORT"] = str(self._ipc.port)
-        env["PCPARTNER_IPC_TOKEN"] = self._ipc.token
-        if getattr(sys, "frozen", False):
-            command = [sys.executable, "--ui"]
-        else:
-            command = [sys.executable, "-m", "companion.app", "--ui"]
-        creationflags = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            if os.name == "nt"
-            else 0
-        )
+    def _terminate_process(self, process: Any) -> None:
+        """结束指定进程对象（terminate → 限时 wait → kill），忽略已退出。
+
+        Args:
+            process: 具有 ``poll`` / ``terminate`` / ``kill`` / ``wait`` 的
+                进程对象，通常为 :class:`subprocess.Popen`。
+        """
+        if process.poll() is not None:
+            return
         try:
-            process = subprocess.Popen(
-                command,
-                env=env,
-                cwd=str(Path(__file__).resolve().parent.parent),
-                creationflags=creationflags,
-            )
+            process.terminate()
         except OSError:
-            return False
-        with self._lock:
-            self._ui_process = process
-        return True
+            return
+        try:
+            process.wait(timeout=2.0)
+            return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            process.kill()
+        except OSError:
+            return
+        try:
+            process.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
     def watch_loop(self) -> None:
-        """首次探测设备，之后每 2 秒刷新托盘在线状态。"""
+        """首次探测设备，之后每 2 秒刷新托盘状态并重新下发持久主题。"""
         try:
             self._device.probe(timeout_s=2.0)
         except (OSError, RuntimeError, ValueError):
             pass
 
+        online = False
         while not self._stop_event.wait(2.0):
+            was_online = online
             try:
                 online = bool(self._device.status().online)
             except (OSError, RuntimeError):
@@ -586,9 +648,12 @@ class CompanionDaemon:
             tray = self._tray
             if tray is not None:
                 tray.set_online(online)
-            process = self._ui_process
-            if process is not None and process.poll() is not None:
-                with self._lock:
+            if online and not was_online:
+                # 恢复在线后重新下发持久化的主题，兑现“离线也能切换主题”。
+                self._send_theme_best_effort(self.settings.theme)
+            with self._lock:
+                process = self._ui_process
+                if process is not None and process.poll() is not None:
                     self._ui_process = None
 
     def toggle_pause(self) -> None:
@@ -646,19 +711,44 @@ class CompanionDaemon:
     def _persist(self, new_settings: AppSettings) -> bool:
         """原子保存设置并更新内存快照。
 
+        调用方必须已经持有 ``_settings_lock``（可重入锁），以保证“读取
+        当前设置 -> 合并补丁 -> 落盘 -> 更新快照”对并发请求是原子的。
+
         Args:
             new_settings: 已通过校验的新设置。
 
         Returns:
             保存成功返回 ``True``；落盘失败返回 ``False`` 且内存设置不变。
         """
-        with self._lock:
+        with self._settings_lock:
             try:
                 save_settings(new_settings, self._settings_path)
             except OSError:
                 return False
-            self._settings = new_settings
+            with self._lock:
+                self._settings = new_settings
             return True
+
+    def _send_theme_best_effort(self, theme: int) -> None:
+        """尽力把主题下发给设备；设备离线或串口不可用时静默忽略。
+
+        下发在 ``_theme_send_lock`` 内串行执行，并在发送前确认该主题仍是
+        最新持久值：若并发请求已经切到更新的主题，旧主题直接跳过，避免
+        迟到的旧值覆盖新值。
+
+        Args:
+            theme: 期望下发的主题编号。
+        """
+        with self._theme_send_lock:
+            with self._lock:
+                current = self._settings.theme
+            if current != theme:
+                return
+            try:
+                self._device.send_theme(theme)
+            except (OSError, RuntimeError, ValueError):
+                # 设备离线不是用户输入错误：主题已保存，恢复在线后仍可下发。
+                return
 
     def _handle_request(self, request: dict[str, Any]) -> dict[str, Any]:
         """按路径分发 IPC 请求；未知路径返回结构化错误。"""
@@ -669,20 +759,35 @@ class CompanionDaemon:
         return handler(body if isinstance(body, dict) else {})
 
     def _api_state(self, _body: dict[str, Any]) -> dict[str, Any]:
-        """返回设置、设备、指标与天气的完整状态快照。"""
+        """返回设置、设备、指标与天气的完整状态快照。
+
+        设备、采集与天气子系统在短暂故障时会抛 ``OSError`` /
+        ``RuntimeError``；状态接口按“服务可用但部分数据缺失”降级返回，
+        不让瞬时错误冒泡成 500。
+        """
         with self._lock:
             settings = self._settings
         try:
             device = self._device.status()
         except (OSError, RuntimeError):
             device = None
+        try:
+            metrics = self._metrics.status()
+        except (OSError, RuntimeError, ValueError):
+            metrics = {}
+        try:
+            weather = _weather_payload(self._wx_svc.latest)
+            weather_error = self._wx_svc.last_error
+        except (OSError, RuntimeError):
+            weather = None
+            weather_error = "weather_unavailable"
         return {
             "ok": True,
             "settings": asdict(settings),
             "device": _device_payload(device),
-            "metrics": self._metrics.status(),
-            "weather": _weather_payload(self._wx_svc.latest),
-            "weather_error": self._wx_svc.last_error,
+            "metrics": metrics,
+            "weather": weather,
+            "weather_error": weather_error,
         }
 
     def _api_cities(self, _body: dict[str, Any]) -> dict[str, Any]:
@@ -704,16 +809,17 @@ class CompanionDaemon:
         if not isinstance(paused, bool):
             return {"ok": False, "err": "bad_type"}
 
-        with self._lock:
+        with self._settings_lock:
             new_settings = replace(self._settings, pause=paused)
-        if not self._persist(new_settings):
-            return {"ok": False, "err": "save_failed"}
+            if not self._persist(new_settings):
+                return {"ok": False, "err": "save_failed"}
+            current = self._settings
         try:
-            self._metrics.set_paused(paused)
+            self._metrics.set_paused(current.pause)
         except (OSError, ValueError):
             pass
         self._refresh_tray()
-        return {"ok": True, "paused": paused}
+        return {"ok": True, "paused": current.pause}
 
     def _api_theme(self, body: dict[str, Any]) -> dict[str, Any]:
         """切换设备主题；设备临时离线时仍保存主题供下次同步。"""
@@ -723,119 +829,136 @@ class CompanionDaemon:
         if theme not in _THEME_IDS:
             return {"ok": False, "err": "bad_theme"}
 
-        with self._lock:
+        with self._settings_lock:
             new_settings = replace(self._settings, theme=theme)
-        if not self._persist(new_settings):
-            return {"ok": False, "err": "save_failed"}
-        try:
-            self._device.send_theme(theme)
-        except (OSError, RuntimeError, ValueError):
-            # 设备离线不是用户输入错误：主题已保存，恢复在线后仍可重新下发。
-            pass
+            if not self._persist(new_settings):
+                return {"ok": False, "err": "save_failed"}
+        self._send_theme_best_effort(theme)
         return {"ok": True, "theme": theme}
 
     def _api_settings(self, body: dict[str, Any]) -> dict[str, Any]:
-        """校验并保存设置补丁，返回最新完整设置。"""
-        new_settings = self.settings
-        city_entry: Optional[CityEntry] = None
+        """校验并保存设置补丁，返回最新完整设置。
+
+        校验、合并、落盘以及读取目标快照全部在 ``_settings_lock`` 内完成，
+        并发补丁不会互相覆盖；主题下发、采集参数更新、天气重配置、注册表
+        写入与托盘刷新等可能阻塞的副作用统一放到锁外，并基于锁内读取的
+        最新快照执行，避免用旧值回写。
+        """
+        theme_requested = False
         changed_city = False
         changed_wx = False
 
-        if "theme" in body:
-            theme = body["theme"]
-            if (
-                isinstance(theme, bool)
-                or not isinstance(theme, int)
-                or theme not in _THEME_IDS
-            ):
-                return {"ok": False, "err": "bad_theme"}
-            new_settings = replace(new_settings, theme=theme)
+        with self._settings_lock:
+            new_settings = self._settings
 
-        if "autostart" in body:
-            autostart = body["autostart"]
-            if not isinstance(autostart, bool):
-                return {"ok": False, "err": "bad_type"}
-            new_settings = replace(new_settings, autostart=autostart)
+            if "theme" in body:
+                theme = body["theme"]
+                if (
+                    isinstance(theme, bool)
+                    or not isinstance(theme, int)
+                    or theme not in _THEME_IDS
+                ):
+                    return {"ok": False, "err": "bad_theme"}
+                new_settings = replace(new_settings, theme=theme)
+                theme_requested = True
 
-        if "pause" in body:
-            pause = body["pause"]
-            if not isinstance(pause, bool):
-                return {"ok": False, "err": "bad_type"}
-            new_settings = replace(new_settings, pause=pause)
+            if "autostart" in body:
+                autostart = body["autostart"]
+                if not isinstance(autostart, bool):
+                    return {"ok": False, "err": "bad_type"}
+                new_settings = replace(new_settings, autostart=autostart)
 
-        if "nic" in body:
-            nic = body["nic"]
-            if not isinstance(nic, str) or not nic.strip():
-                return {"ok": False, "err": "bad_type"}
-            new_settings = replace(new_settings, nic=nic.strip())
+            if "pause" in body:
+                pause = body["pause"]
+                if not isinstance(pause, bool):
+                    return {"ok": False, "err": "bad_type"}
+                new_settings = replace(new_settings, pause=pause)
 
-        if "refresh_s" in body:
-            refresh = body["refresh_s"]
-            if isinstance(refresh, bool) or not isinstance(refresh, (int, float)):
-                return {"ok": False, "err": "bad_type"}
-            if refresh not in ALLOWED_REFRESH_SECONDS:
-                return {"ok": False, "err": "bad_refresh"}
-            new_settings = replace(new_settings, refresh_s=float(refresh))
+            if "setup_done" in body:
+                setup_done = body["setup_done"]
+                if not isinstance(setup_done, bool):
+                    return {"ok": False, "err": "bad_setup_done"}
+                new_settings = replace(new_settings, setup_done=setup_done)
 
-        if "wx_min" in body:
-            wx_min = body["wx_min"]
-            if isinstance(wx_min, bool) or not isinstance(wx_min, int):
-                return {"ok": False, "err": "bad_type"}
-            if wx_min not in ALLOWED_WX_MINUTES:
-                return {"ok": False, "err": "bad_wx_min"}
-            new_settings = replace(new_settings, wx_min=wx_min)
-            changed_wx = True
+            if "nic" in body:
+                nic = body["nic"]
+                if not isinstance(nic, str) or not nic.strip():
+                    return {"ok": False, "err": "bad_type"}
+                new_settings = replace(new_settings, nic=nic.strip())
 
-        if "city" in body:
-            raw_city = body["city"]
-            if not isinstance(raw_city, dict):
-                return {"ok": False, "err": "bad_type"}
-            province = raw_city.get("p")
-            city_name = raw_city.get("c")
-            if (
-                not isinstance(province, str)
-                or not province.strip()
-                or not isinstance(city_name, str)
-                or not city_name.strip()
-            ):
-                return {"ok": False, "err": "bad_type"}
-            try:
-                city_entry = self._city_db.find_city(
-                    province.strip(), city_name.strip()
+            if "refresh_s" in body:
+                refresh = body["refresh_s"]
+                if isinstance(refresh, bool) or not isinstance(
+                    refresh, (int, float)
+                ):
+                    return {"ok": False, "err": "bad_type"}
+                if refresh not in ALLOWED_REFRESH_SECONDS:
+                    return {"ok": False, "err": "bad_refresh"}
+                new_settings = replace(new_settings, refresh_s=float(refresh))
+
+            if "wx_min" in body:
+                wx_min = body["wx_min"]
+                if isinstance(wx_min, bool) or not isinstance(wx_min, int):
+                    return {"ok": False, "err": "bad_type"}
+                if wx_min not in ALLOWED_WX_MINUTES:
+                    return {"ok": False, "err": "bad_wx_min"}
+                new_settings = replace(new_settings, wx_min=wx_min)
+                changed_wx = True
+
+            if "city" in body:
+                raw_city = body["city"]
+                if not isinstance(raw_city, dict):
+                    return {"ok": False, "err": "bad_type"}
+                province = raw_city.get("p")
+                city_name = raw_city.get("c")
+                if (
+                    not isinstance(province, str)
+                    or not province.strip()
+                    or not isinstance(city_name, str)
+                    or not city_name.strip()
+                ):
+                    return {"ok": False, "err": "bad_type"}
+                try:
+                    city_entry = self._city_db.find_city(
+                        province.strip(), city_name.strip()
+                    )
+                except KeyError:
+                    return {"ok": False, "err": "bad_city"}
+                new_settings = replace(
+                    new_settings,
+                    city=CitySetting(
+                        p=city_entry.p,
+                        c=city_entry.c,
+                        lat=city_entry.lat,
+                        lon=city_entry.lon,
+                    ),
                 )
-            except KeyError:
-                return {"ok": False, "err": "bad_city"}
-            new_settings = replace(
-                new_settings,
-                city=CitySetting(
-                    p=city_entry.p,
-                    c=city_entry.c,
-                    lat=city_entry.lat,
-                    lon=city_entry.lon,
-                ),
-            )
-            changed_city = True
+                changed_city = True
 
-        if not self._persist(new_settings):
-            return {"ok": False, "err": "save_failed"}
+            if not self._persist(new_settings):
+                return {"ok": False, "err": "save_failed"}
+            # 并发补丁可能已覆盖本次写入；后续副作用一律基于最新快照。
+            current = self._settings
+            if changed_city or changed_wx:
+                self._city_entry = self._resolve_city_entry(current.city)
 
+        if theme_requested:
+            self._send_theme_best_effort(current.theme)
         if "pause" in body:
             try:
-                self._metrics.set_paused(new_settings.pause)
+                self._metrics.set_paused(current.pause)
             except (OSError, ValueError):
                 pass
         if "refresh_s" in body:
             try:
-                self._metrics.set_refresh_s(new_settings.refresh_s)
+                self._metrics.set_refresh_s(current.refresh_s)
             except (OSError, ValueError):
                 pass
         if "nic" in body:
             try:
-                self._metrics.set_nic(new_settings.nic)
+                self._metrics.set_nic(current.nic)
             except (OSError, ValueError):
                 pass
-        if changed_city and city_entry is not None:
-            self._city_entry = city_entry
         if changed_city or changed_wx:
             self._configure_weather()
         if "autostart" in body:
@@ -843,7 +966,7 @@ class CompanionDaemon:
         if "pause" in body:
             self._refresh_tray()
 
-        return {"ok": True, "settings": asdict(new_settings)}
+        return {"ok": True, "settings": asdict(current)}
 
     def _api_weather_test(self, _body: dict[str, Any]) -> dict[str, Any]:
         """立即触发一次天气刷新，并返回当前快照与最近错误。"""
@@ -863,15 +986,19 @@ class CompanionDaemon:
         }
 
     def _api_device_probe(self, _body: dict[str, Any]) -> dict[str, Any]:
-        """主动探测设备在线状态。"""
+        """主动探测设备在线状态；探测或状态读取失败按离线降级返回。"""
         try:
             online = bool(self._device.probe())
         except (OSError, RuntimeError, ValueError):
             online = False
+        try:
+            status = self._device.status()
+        except (OSError, RuntimeError):
+            status = None
         return {
             "ok": True,
             "online": online,
-            "device": _device_payload(self._device.status()),
+            "device": _device_payload(status),
         }
 
     def _api_usb_scan(self, _body: dict[str, Any]) -> dict[str, Any]:
@@ -1193,9 +1320,13 @@ def run_daemon(*, no_ui: bool = False) -> int:
         daemon.request_stop()
         tray.stop()
         if watcher is not None and watcher is not threading.current_thread():
-            watcher.join(timeout=3.0)
-        daemon.stop()
-        release_single_instance(handle)
+            watcher.join(timeout=2.0)
+        try:
+            daemon.stop()
+        finally:
+            # 即使 daemon.stop() 抛错（例如子系统退出异常），也必须释放
+            # 单实例互斥量，否则下次启动会被误判为已有实例。
+            release_single_instance(handle)
 
 
 def main(argv: Optional[list[str]] = None) -> int:

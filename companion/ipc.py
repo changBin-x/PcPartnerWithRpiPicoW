@@ -111,6 +111,7 @@ class _IpcHTTPServer(ThreadingHTTPServer):
     Attributes:
         handler_fn: 调用方提供的请求处理器。
         ipc_token: 本实例启动时生成的 Bearer Token。
+        allowed_routes: 本实例生效的路由白名单。
     """
 
     # 每个请求一个守护线程：客户端提前断开也不会阻止进程退出。
@@ -119,16 +120,24 @@ class _IpcHTTPServer(ThreadingHTTPServer):
     # 保持 False 可避免随机端口在本进程存活期间被抢占。
     allow_reuse_address = False
 
-    def __init__(self, handler_fn: IpcHandler, token: str) -> None:
+    def __init__(
+        self,
+        handler_fn: IpcHandler,
+        token: str,
+        allowed_routes: dict[str, frozenset[str]],
+    ) -> None:
         """绑定 ``127.0.0.1`` 的随机空闲端口。
 
         Args:
             handler_fn: 收到合法请求后调用的处理器。
             token: 本实例用于校验 Authorization 的 Bearer Token。
+            allowed_routes: 路径到允许方法集合的路由白名单；由
+                :class:`IpcServer` 注入，避免依赖模块级可变状态。
         """
         super().__init__(("127.0.0.1", 0), _IpcRequestHandler)
         self.handler_fn = handler_fn
         self.ipc_token = token
+        self.allowed_routes = allowed_routes
 
 
 class _IpcRequestHandler(BaseHTTPRequestHandler):
@@ -180,7 +189,7 @@ class _IpcRequestHandler(BaseHTTPRequestHandler):
             return
 
         path = urlsplit(self.path).path
-        methods = _ROUTES.get(path)
+        methods = self.server.allowed_routes.get(path)
         if methods is None or self.command not in methods:
             self._send_json(
                 HTTPStatus.NOT_FOUND,
@@ -330,20 +339,34 @@ class IpcServer:
         server.stop()
     """
 
-    def __init__(self, handler: IpcHandler) -> None:
+    def __init__(
+        self,
+        handler: IpcHandler,
+        *,
+        routes: dict[str, set[str] | frozenset[str]] | None = None,
+    ) -> None:
         """生成随机 Token，暂不绑定端口。
 
         Args:
             handler: 收到合法请求后调用的处理器；必须可被多个请求线程并发
                 调用，内部共享状态需自行加锁。
+            routes: 路由白名单（路径 -> 允许的 HTTP 方法）；``None`` 时使用
+                模块级默认 ``_ROUTES``。传入的映射在构造时复制为
+                ``frozenset``，不会修改调用方的字典，也不会污染默认表。
 
         Raises:
-            TypeError: ``handler`` 不可调用。
+            TypeError: ``handler`` 不可调用，或 ``routes`` 不是字典。
         """
         if not callable(handler):
             raise TypeError("handler 必须可调用")
+        if routes is not None and not isinstance(routes, dict):
+            raise TypeError("routes 必须是字典")
+        source = _ROUTES if routes is None else routes
         self._handler = handler
         self._token = secrets.token_urlsafe(32)
+        self._routes: dict[str, frozenset[str]] = {
+            path: frozenset(methods) for path, methods in source.items()
+        }
         self._server: _IpcHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -376,7 +399,7 @@ class IpcServer:
         if self._server is not None:
             raise RuntimeError("IPC 服务已经启动")
 
-        server = _IpcHTTPServer(self._handler, self._token)
+        server = _IpcHTTPServer(self._handler, self._token, self._routes)
         thread = threading.Thread(
             target=server.serve_forever,
             kwargs={"poll_interval": _SERVE_POLL_SECONDS},

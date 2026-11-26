@@ -24,6 +24,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from companion import ipc as ipc_module
 from companion.ipc import IpcClient, IpcServer, _origin_allowed, ipc_state_path
 
 # 允许的最大请求体字节数，与实现中的边界保持一致。
@@ -343,6 +344,34 @@ class CompanionIpcTests(unittest.TestCase):
         second = IpcServer(self._echo_handler)
         self.assertGreaterEqual(len(first.token), 32)
         self.assertNotEqual(first.token, second.token)
+
+    def test_custom_routes_are_injected_without_mutating_defaults(self):
+        """显式注入的路由立即生效，且不污染模块级默认路由表。"""
+        server = IpcServer(
+            self._echo_handler,
+            routes={"/api/custom": {"POST"}},
+        )
+        port = server.start()
+        self.addCleanup(server.stop)
+        client = IpcClient(port, server.token)
+
+        result = client.post("/api/custom", {"value": 1})
+        self.assertIs(result["ok"], True)
+        self.assertEqual(result["body"], {"value": 1})
+        self.assertEqual(self.calls[-1]["path"], "/api/custom")
+
+        # 未注入的默认路由不再对当前实例开放，证明白名单以注入值为准。
+        missing = client.get("/api/state")
+        self.assertEqual(missing, {"ok": False, "error": "not found"})
+
+        # 注入只影响当前实例，模块级默认表保持原样。
+        self.assertNotIn("/api/custom", ipc_module._ROUTES)
+        self.assertIn("/api/state", ipc_module._ROUTES)
+
+    def test_routes_reject_non_dict(self):
+        """``routes`` 不是字典时在构造阶段直接拒绝。"""
+        with self.assertRaises(TypeError):
+            IpcServer(self._echo_handler, routes=[("/api/x", {"GET"})])
 
 
 if __name__ == "__main__":

@@ -21,11 +21,16 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+import pystray
 
 from companion import app as companion_app
 from companion import tray as companion_tray
@@ -35,6 +40,47 @@ from companion.settings import AppSettings, CitySetting
 
 # 合法主题编号范围，与固件和设置模块保持一致。
 VALID_THEMES = (0, 1, 2, 3, 4)
+
+
+class _FakeUiProcess:
+    """模拟 ``subprocess.Popen`` 的最小进程对象，记录终止与等待调用。"""
+
+    def __init__(self, pid: int = 4242, wait_timeout_once: bool = False) -> None:
+        """初始化仍处运行状态的假进程。
+
+        Args:
+            pid: 进程 ID。
+            wait_timeout_once: 第一次 ``wait`` 是否抛出
+                ``subprocess.TimeoutExpired``，用于验证强制结束路径。
+        """
+        self.pid = pid
+        self.returncode: int | None = None
+        self.terminate_calls = 0
+        self.kill_calls = 0
+        self.wait_timeouts: list[float | None] = []
+        self._raise_timeout = wait_timeout_once
+
+    def poll(self) -> int | None:
+        """返回退出码；``None`` 表示仍在运行。"""
+        return self.returncode
+
+    def terminate(self) -> None:
+        """记录优雅终止调用。"""
+        self.terminate_calls += 1
+        self.returncode = 0
+
+    def kill(self) -> None:
+        """记录强制结束调用。"""
+        self.kill_calls += 1
+        self.returncode = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        """记录超时参数并按配置模拟超时。"""
+        self.wait_timeouts.append(timeout)
+        if self._raise_timeout:
+            self._raise_timeout = False
+            raise subprocess.TimeoutExpired(cmd="ui", timeout=timeout)
+        return 0 if self.returncode is None else self.returncode
 
 
 class _FakeMetrics:
@@ -369,6 +415,208 @@ class CompanionAppTests(unittest.TestCase):
         controller.refresh_menu()
         controller.stop()
         controller.stop()
+
+    def test_stop_terminates_running_ui_process(self) -> None:
+        """``stop`` 对仍在运行的界面子进程执行 terminate 并限时等待。"""
+        daemon = self._make_daemon()
+        process = _FakeUiProcess()
+        daemon._ui_process = process
+
+        daemon.stop()
+
+        self.assertEqual(process.terminate_calls, 1)
+        self.assertEqual(process.wait_timeouts, [2.0])
+        self.assertEqual(process.kill_calls, 0)
+        self.assertIsNone(daemon._ui_process)
+
+    def test_stop_force_kills_ui_process_on_wait_timeout(self) -> None:
+        """优雅终止超时后升级为 ``kill``，避免留下孤儿进程。"""
+        daemon = self._make_daemon()
+        process = _FakeUiProcess(wait_timeout_once=True)
+        daemon._ui_process = process
+
+        daemon.stop()
+
+        self.assertEqual(process.terminate_calls, 1)
+        self.assertEqual(process.kill_calls, 1)
+        self.assertEqual(process.wait_timeouts, [2.0, 1.0])
+        self.assertIsNone(daemon._ui_process)
+
+    def test_concurrent_spawn_or_focus_only_spawns_one_ui(self) -> None:
+        """并发托盘点击与 ``/api/window/show`` 只创建一个界面进程。"""
+        daemon = self._make_daemon()
+        process = _FakeUiProcess()
+        barrier = threading.Barrier(2)
+        results: list[bool] = []
+
+        def _call() -> None:
+            """等待两个线程同时进入后调用拉起逻辑。"""
+            barrier.wait()
+            results.append(daemon.spawn_or_focus_ui())
+
+        expected_flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            if os.name == "nt"
+            else 0
+        )
+        with patch.object(
+            companion_app.subprocess, "Popen", return_value=process
+        ) as popen, patch.object(
+            companion_app, "_bring_ui_to_foreground", return_value=True
+        ):
+            threads = [threading.Thread(target=_call) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5.0)
+
+        self.assertEqual(results, [True, True])
+        popen.assert_called_once()
+        self.assertEqual(popen.call_args.kwargs["creationflags"], expected_flags)
+        self.assertIs(daemon._ui_process, process)
+
+    def test_tray_menu_items_callbacks_and_set_online(self) -> None:
+        """托盘菜单文案、勾选回调、动作回调与图标切换均按状态工作。"""
+        state = {"paused": False, "autostart": False}
+        calls: list[str] = []
+        captured: dict[str, object] = {}
+
+        def factory(name, image, title, menu):
+            """捕获菜单并返回可断言的图标替身。"""
+            captured["menu"] = menu
+            return Mock()
+
+        controller = companion_tray.TrayController(
+            on_open=lambda: calls.append("open"),
+            on_toggle_pause=lambda: state.__setitem__(
+                "paused", not state["paused"]
+            ),
+            is_paused=lambda: state["paused"],
+            on_toggle_autostart=lambda: state.__setitem__(
+                "autostart", not state["autostart"]
+            ),
+            is_autostart=lambda: state["autostart"],
+            on_quit=lambda: calls.append("quit"),
+            icon_factory=factory,
+        )
+        icon = controller._icon
+        menu = captured["menu"]
+        self.assertIsNotNone(menu)
+        items = [
+            item for item in menu.items if item is not pystray.Menu.SEPARATOR
+        ]
+        by_text = {item.text: item for item in items}
+        self.assertEqual(
+            set(by_text),
+            {"打开主界面", "暂停监控", "开机自启动", "退出"},
+        )
+
+        by_text["打开主界面"](icon)
+        self.assertEqual(calls, ["open"])
+
+        pause_item = by_text["暂停监控"]
+        pause_item(icon)
+        self.assertTrue(state["paused"])
+        self.assertEqual(pause_item.text, "恢复监控")
+        icon.update_menu.assert_called_once_with()
+
+        autostart_item = by_text["开机自启动"]
+        self.assertFalse(autostart_item.checked)
+        autostart_item(icon)
+        self.assertTrue(state["autostart"])
+        self.assertTrue(autostart_item.checked)
+
+        controller.set_online(True)
+        self.assertEqual(icon.icon.getpixel((16, 16)), (74, 222, 128, 255))
+
+        by_text["退出"](icon)
+        self.assertIn("quit", calls)
+        icon.stop.assert_called_once_with()
+
+    @unittest.skipUnless(os.name == "nt", "单实例互斥量仅支持 Windows")
+    def test_single_instance_mutex_lifecycle(self) -> None:
+        """同一名称第二次获取返回 ``None``，释放后可重新获取。"""
+        name = rf"Local\PcPartnerTest.{os.getpid()}.{time.monotonic_ns()}"
+        first = companion_app.acquire_single_instance(name)
+        self.assertIsInstance(first, int)
+        self.assertIsNone(companion_app.acquire_single_instance(name))
+
+        companion_app.release_single_instance(first)
+
+        second = companion_app.acquire_single_instance(name)
+        self.assertIsNotNone(second)
+        companion_app.release_single_instance(second)
+
+    def test_start_writes_ipc_state_utf8_lf_and_stop_removes_it(self) -> None:
+        """启动写入 UTF-8/LF 的 ``ipc.json``，停止时删除该文件。"""
+        daemon = self._make_daemon()
+        path = companion_app.ipc_state_path()
+
+        self.assertTrue(path.exists())
+        raw = path.read_bytes()
+        self.assertNotIn(b"\r\n", raw)
+        self.assertTrue(raw.endswith(b"\n"))
+        payload = json.loads(raw.decode("utf-8"))
+        self.assertEqual(payload["port"], daemon.port)
+        self.assertEqual(payload["token"], daemon.token)
+
+        daemon.stop()
+        self.assertFalse(path.exists())
+
+    def test_api_settings_theme_is_sent_to_device(self) -> None:
+        """``/api/settings`` 携带主题时与 ``/api/theme`` 一样下发设备。"""
+        daemon = self._make_daemon()
+        bridge = self._make_bridge(daemon)
+
+        result = bridge.save_settings({"theme": 4})
+
+        self.assertIs(result["ok"], True)
+        self.assertEqual(result["settings"]["theme"], 4)
+        self.assertEqual(self.device.theme_history, [4])
+        on_disk = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["theme"], 4)
+
+    def test_api_settings_validates_setup_done(self) -> None:
+        """``setup_done`` 只接受布尔值，非法值返回 ``bad_setup_done``。"""
+        daemon = self._make_daemon()
+        bridge = self._make_bridge(daemon)
+
+        rejected = bridge.save_settings({"setup_done": 1})
+        self.assertEqual(rejected, {"ok": False, "err": "bad_setup_done"})
+        self.assertIs(daemon.settings.setup_done, False)
+        self.assertFalse(self.settings_path.exists())
+
+        accepted = bridge.save_settings({"setup_done": True})
+        self.assertIs(accepted["ok"], True)
+        self.assertIs(accepted["settings"]["setup_done"], True)
+        self.assertIs(daemon.settings.setup_done, True)
+
+    def test_run_daemon_releases_resources_when_stop_raises(self) -> None:
+        """``daemon.stop()`` 抛错时仍释放互斥量并等待观察线程。"""
+        daemon = Mock()
+        daemon.stop.side_effect = RuntimeError("stop failed")
+        tray = Mock()
+        watcher = Mock()
+
+        with patch.object(
+            companion_app, "acquire_single_instance", return_value=42
+        ), patch.object(
+            companion_app, "release_single_instance"
+        ) as release, patch.object(
+            companion_app, "CompanionDaemon", return_value=daemon
+        ), patch.object(
+            companion_app, "TrayController", return_value=tray
+        ), patch.object(
+            companion_app.threading, "Thread", return_value=watcher
+        ):
+            with self.assertRaises(RuntimeError):
+                companion_app.run_daemon(no_ui=True)
+
+        watcher.join.assert_called_once_with(timeout=2.0)
+        daemon.request_stop.assert_called_once_with()
+        daemon.stop.assert_called_once_with()
+        tray.stop.assert_called_once_with()
+        release.assert_called_once_with(42)
 
     def test_main_routes_ui_and_daemon_modes(self) -> None:
         """``--ui`` 只调用 run_ui，``--no-ui`` 以 no_ui=True 调用 run_daemon。"""
