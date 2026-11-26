@@ -221,3 +221,12 @@ add_executable(test_softap_portal
 target_link_libraries(test_softap_portal cjson_lib)
 
 add_test(NAME softap_portal COMMAND test_softap_portal)
+
+# --------------------------------------------------- USB CDC 配网通道
+add_executable(test_usb_config_link
+    test_usb_config_link.c
+    ../src/provision/usb_config_link.c
+)
+target_link_libraries(test_usb_config_link cjson_lib)
+
+add_test(NAME usb_config_link COMMAND test_usb_config_link)
