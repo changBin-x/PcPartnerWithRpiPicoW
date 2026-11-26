@@ -35,15 +35,16 @@ try {
     # 1. 生成安装与 exe 图标（32×32 画布放大到标准 ICO 多尺寸）
     # ---------------------------------------------------------------
     $IconScript = @'
+import sys
 from companion.tray import create_tray_image
 
 create_tray_image(True).save(
-    r"companion\data\app.ico",
+    sys.argv[1],
     format="ICO",
     sizes=[(16, 16), (32, 32), (48, 48), (256, 256)],
 )
 '@
-    & python -c $IconScript
+    $IconScript | & python - $IconPath
     if ($LASTEXITCODE -ne 0) {
         throw "生成图标失败：companion.tray.create_tray_image 执行异常。"
     }
@@ -71,8 +72,8 @@ create_tray_image(True).save(
         --name "PcPartnerDesk" `
         --icon "$IconPath" `
         --hidden-import "pystray._win32" `
-        --add-data "companion\data;companion\data" `
-        --add-data "companion\webui;companion\webui" `
+        --add-data "$CompanionDir\data;companion\data" `
+        --add-data "$CompanionDir\webui;companion\webui" `
         --distpath "$DistDir" `
         --workpath "$WorkDir" `
         --specpath "$WorkDir" `
@@ -110,7 +111,7 @@ create_tray_image(True).save(
 
     & $IsccPath $InstallerScript
     if ($LASTEXITCODE -ne 0) {
-        throw "Inno Setup 编译失败（退出码 $LASTEXITCODE）。"
+        throw "Inno Setup 编译失败（退出码 $LASTEXITCODE）；若提示找不到 ChineseSimplified.isl，请确认已将简体中文语言包放入 Inno Setup 6 的 Languages 目录。"
     }
     Write-Host "安装包已生成：$(Join-Path $DistDir 'installer')"
 }

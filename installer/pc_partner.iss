@@ -28,6 +28,9 @@ DefaultDirName={localappdata}\Programs\PcPartnerDesk
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+MinVersion=10.0.19041
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 ; 与应用的单实例互斥量同名；安装/卸载时若程序仍在运行会提示先关闭。
 AppMutex=Local\PcPartnerDesk.SingleInstance
 OutputDir=..\dist\installer
@@ -128,4 +131,13 @@ begin
   end;
 
   Result := False;
+end;
+
+{ 卸载收尾时无条件删除 HKCU Run 自启动键，覆盖后来在托盘中开启的自启动。 }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'PcPartnerDesk');
+  end;
 end;

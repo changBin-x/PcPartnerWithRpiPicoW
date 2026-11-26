@@ -683,6 +683,21 @@ class CompanionAppTests(unittest.TestCase):
                 daemon.stop()
         self.assertFalse(ipc_file.exists())
 
+    def test_sync_autostart_respects_registry_on_fresh_install(self) -> None:
+        """首次启动尚未生成设置文件时，应尊重安装器勾选状态，不得强行回写 Run 键。"""
+        setter = Mock()
+        daemon = companion_app.CompanionDaemon(
+            settings_path=self.settings_path,
+            device=self.device,
+            metrics=self.metrics,
+            weather_service=self.weather,
+            autostart_setter=setter,
+            get_autostart_fn=lambda: False,
+        )
+        daemon.sync_autostart()
+        self.assertFalse(daemon.settings.autostart)
+        setter.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

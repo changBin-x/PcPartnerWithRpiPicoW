@@ -41,3 +41,7 @@ pico_freertos_firmware/tests/render_preview.c
 # 宿主构建目录
 pico_freertos_firmware/build-host/
 pico_freertos_firmware/tests/build-wsl
+
+# 桌面伴侣打包产物
+dist/
+companion/data/app.ico

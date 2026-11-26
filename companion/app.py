@@ -54,6 +54,7 @@ from .settings import (
     AppSettings,
     CitySetting,
     default_settings_path,
+    get_autostart,
     load_settings,
     save_settings,
     set_autostart,
@@ -389,6 +390,7 @@ class CompanionDaemon:
         weather_client: Optional[WeatherClient] = None,
         softap: Optional[SoftapWifiHelper] = None,
         autostart_setter: Optional[Callable[[bool], None]] = None,
+        get_autostart_fn: Optional[Callable[[], bool]] = None,
         ipc_server_factory: Optional[Callable[[Any], IpcServer]] = None,
     ) -> None:
         """加载设置并组装各子系统，但不启动线程或绑定端口。
@@ -435,6 +437,7 @@ class CompanionDaemon:
         )
         self._softap = softap if softap is not None else SoftapWifiHelper()
         self._set_autostart = autostart_setter or set_autostart
+        self._get_autostart = get_autostart_fn or get_autostart
 
         self._started = False
         self._stopped = False
@@ -549,9 +552,20 @@ class CompanionDaemon:
         self._stop_event.set()
 
     def sync_autostart(self) -> None:
-        """把设置中的自启动开关同步到注册表；失败不阻塞启动。"""
+        """同步开机自启动状态：首启以安装器写入的注册表为准，之后按设置同步。"""
+        with self._settings_lock:
+            is_fresh = not self._settings_path.is_file()
+            if is_fresh:
+                try:
+                    reg_enabled = bool(self._get_autostart())
+                except OSError:
+                    return
+                with self._lock:
+                    self._settings = replace(self._settings, autostart=reg_enabled)
+                return
+            enabled = self._settings.autostart
         try:
-            self._set_autostart(self.settings.autostart)
+            self._set_autostart(enabled)
         except (OSError, ValueError):
             return
 
