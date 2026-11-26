@@ -212,3 +212,12 @@ add_executable(test_wifi_cred_store
 )
 
 add_test(NAME wifi_cred_store COMMAND test_wifi_cred_store)
+
+# --------------------------------------------------- SoftAP 配网门户
+add_executable(test_softap_portal
+    test_softap_portal.c
+    ../src/provision/softap_portal.c
+)
+target_link_libraries(test_softap_portal cjson_lib)
+
+add_test(NAME softap_portal COMMAND test_softap_portal)

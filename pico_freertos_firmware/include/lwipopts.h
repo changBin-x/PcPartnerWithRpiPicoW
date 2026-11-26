@@ -50,6 +50,9 @@
 #define LWIP_DHCP 1
 #define LWIP_DNS 1
 
+/* 8765 监听 + SoftAP DHCP Server + DNS + NTP + 冗余裕量。 */
+#define MEMP_NUM_UDP_PCB 6
+
 /* TCP 参数：HTTPS 走 Wi-Fi，MSS 按以太网 MTU 取 1460；窗口先给 4 个段，
  * 由网络任务按实测吞吐调整。 */
 #define TCP_MSS 1460
