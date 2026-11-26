@@ -3,10 +3,12 @@
 覆盖范围：
 
 - 有线/无线网卡的自动选择与显式指定；
-- 虚拟网卡（WSL、Tailscale、Docker、Hyper-V 等）过滤；
-- 本机 IPv4 变化后套接字的关闭与重新绑定；
-- 发送、暂停、恢复与停止的完整时序；
-- 刷新间隔的边界校验。
+- 虚拟网卡（WSL、Tailscale、Docker、Hyper-V、Clash/TUN 等）过滤；
+- TUN 代理（198.18.0.0/15）抢占默认路由时，自动选网仍落到真实局域网；
+- 本机 IPv4 变化后套接字的关闭与重新绑定，换网卡立即唤醒；
+- 发送、暂停、恢复与停止的完整时序，暂停中停止不挂死；
+- 发送失败的错误记录、端点清理与下一拍自动恢复；
+- 状态快照键集合、刷新间隔与构造参数的边界校验。
 
 测试中的套接字、采集器与网卡解析全部使用替身，不触碰真实网络与
 ``nvidia-smi``，因此在无网卡的 CI 环境也能稳定运行。
@@ -47,13 +49,18 @@ def _all_up(names) -> dict[str, SimpleNamespace]:
 
 
 class FakeSocket:
-    """记录绑定、发送与关闭行为的套接字替身。"""
+    """记录绑定、发送与关闭行为的套接字替身。
 
-    def __init__(self, local_ip: str) -> None:
+    ``fail_first`` 大于 0 时，前若干次 ``sendto`` 抛出 ``OSError``，用于
+    复现“发送失败 -> 清理端点 -> 下一拍恢复”的路径。
+    """
+
+    def __init__(self, local_ip: str, fail_first: int = 0) -> None:
         self.local_ip = local_ip
         self.bound = None
         self.options = ()
         self.closed = False
+        self.fail_remaining = fail_first
         self.sent: list[tuple[bytes, tuple[str, int]]] = []
 
     def setsockopt(self, *args) -> None:
@@ -65,7 +72,10 @@ class FakeSocket:
         self.bound = address
 
     def sendto(self, packet: bytes, address) -> int:
-        """记录发出的数据报并返回字节数。"""
+        """记录发出的数据报并返回字节数；剩余失败次数未清零时抛错。"""
+        if self.fail_remaining > 0:
+            self.fail_remaining -= 1
+            raise OSError("模拟发送失败")
         self.sent.append((packet, address))
         return len(packet)
 
@@ -116,9 +126,9 @@ class FakeProbeSocket:
         self.closed = True
 
 
-def _bind_fake_socket(local_ip: str) -> FakeSocket:
+def _bind_fake_socket(local_ip: str, fail_first: int = 0) -> FakeSocket:
     """模拟 ``_open_broadcast_socket`` 的完整行为：设选项、绑定、返回。"""
-    sock = FakeSocket(local_ip)
+    sock = FakeSocket(local_ip, fail_first)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     sock.bind((local_ip, 0))
     return sock
@@ -162,6 +172,58 @@ class SelectInterfaceTests(unittest.TestCase):
             select_active_interface(),
             ("WLAN", "192.168.1.25", "192.168.1.255"),
         )
+
+    @patch("companion.metrics_runner._default_route_ip", return_value="198.18.0.1")
+    @patch("companion.metrics_runner.psutil.net_if_stats")
+    @patch("companion.metrics_runner.psutil.net_if_addrs")
+    def test_auto_mode_skips_clash_tun_holding_default_route(
+        self, net_if_addrs, net_if_stats, _default_route
+    ):
+        """FlClash 的 TUN 网卡抢到默认路由时，auto 仍必须选真实有线网卡。
+
+        回归场景：代理软件把虚拟网卡设成 198.18.0.1 并接管默认路由，旧实现
+        会因“地址等于默认路由源地址 +100”把广播发进隧道，Pico 收不到任何
+        指标。名字含 clash 与地址落在 198.18.0.0/15 两道过滤都要生效。
+        """
+        addresses = {
+            "FlClash": [_ipv4("198.18.0.1", "255.255.0.0")],
+            "以太网": [_ipv4("192.168.1.10")],
+        }
+        net_if_addrs.return_value = addresses
+        net_if_stats.return_value = _all_up(addresses)
+
+        self.assertEqual(
+            select_active_interface("auto"),
+            ("以太网", "192.168.1.10", "192.168.1.255"),
+        )
+        self.assertEqual(list_available_interfaces(), ["以太网"])
+        # 用户显式点名时仍然允许使用 TUN 网卡。
+        self.assertEqual(
+            select_active_interface("FlClash"),
+            ("FlClash", "198.18.0.1", "198.18.255.255"),
+        )
+
+    @patch("companion.metrics_runner._default_route_ip", return_value="198.18.0.1")
+    @patch("companion.metrics_runner.psutil.net_if_stats")
+    @patch("companion.metrics_runner.psutil.net_if_addrs")
+    def test_auto_mode_skips_tunnel_networks_by_address(
+        self, net_if_addrs, net_if_stats, _default_route
+    ):
+        """网卡改名成 Ethernet 也骗不过地址过滤：基准测试/NAT/链路本地全跳过。"""
+        addresses = {
+            "Ethernet 2": [_ipv4("198.18.0.1", "255.255.0.0")],
+            "Ethernet 3": [_ipv4("100.64.0.9", "255.192.0.0")],
+            "Ethernet 4": [_ipv4("169.254.10.20", "255.255.0.0")],
+            "以太网": [_ipv4("192.168.1.10")],
+        }
+        net_if_addrs.return_value = addresses
+        net_if_stats.return_value = _all_up(addresses)
+
+        self.assertEqual(
+            select_active_interface("auto"),
+            ("以太网", "192.168.1.10", "192.168.1.255"),
+        )
+        self.assertEqual(list_available_interfaces(), ["以太网"])
 
     @patch("companion.metrics_runner._default_route_ip", return_value="192.168.1.25")
     @patch("companion.metrics_runner.psutil.net_if_stats")
@@ -254,6 +316,13 @@ class SelectInterfaceTests(unittest.TestCase):
             "tap0",
             "docker0",
             "veth123",
+            "FlClash",
+            "Mihomo",
+            "sing-box",
+            "v2rayN",
+            "NekoRay",
+            "SSTap",
+            "WinTun",
         )
         for name in virtual_names:
             with self.subTest(name=name):
@@ -269,6 +338,26 @@ class SelectInterfaceTests(unittest.TestCase):
             self.assertEqual(_default_route_ip(), "192.168.1.25")
         self.assertTrue(probe.closed)
         self.assertEqual(probe.target, ("223.5.5.5", 53))
+
+    def test_default_route_ip_returns_none_when_connect_fails(self):
+        """路由探测连接失败时返回 None 并关闭套接字，而不是把异常抛给调用方。"""
+        probe = FakeProbeSocket()
+
+        def fail_connect(_target) -> None:
+            raise OSError("网络不可达")
+
+        probe.connect = fail_connect
+        with patch("companion.metrics_runner.socket.socket", return_value=probe):
+            self.assertIsNone(_default_route_ip())
+        self.assertTrue(probe.closed)
+
+    def test_default_route_ip_returns_none_when_socket_creation_fails(self):
+        """探测套接字建不起来时返回 None，由调用方退回按网卡类型打分。"""
+        with patch(
+            "companion.metrics_runner.socket.socket",
+            side_effect=OSError("句柄耗尽"),
+        ):
+            self.assertIsNone(_default_route_ip())
 
     def test_open_broadcast_socket_configures_and_binds(self):
         """广播套接字必须开启 SO_BROADCAST 并绑定到选定网卡的地址。"""
@@ -336,6 +425,67 @@ class MetricsRunnerTests(unittest.TestCase):
         self.assertEqual(sockets[1].bound, ("192.168.1.99", 0))
         self.assertTrue(sockets[1].closed)
 
+    def test_set_nic_wakes_runner_and_rebinds_immediately(self):
+        """运行中换网卡必须立即重绑并关闭旧套接字，而不是等满一个刷新周期。"""
+        endpoints = {
+            "WLAN": ("WLAN", "192.168.1.25", "192.168.1.255"),
+            "以太网": ("以太网", "10.0.0.8", "10.0.0.255"),
+        }
+        sockets: list[FakeSocket] = []
+
+        def make_socket(local_ip: str) -> FakeSocket:
+            sockets.append(_bind_fake_socket(local_ip))
+            return sockets[-1]
+
+        runner = MetricsRunner(
+            refresh_s=2.0,
+            nic="WLAN",
+            resolve_endpoint=lambda nic: endpoints[nic],
+            collector_factory=lambda _nic: FakeCollector(),
+            socket_factory=make_socket,
+            wall_clock=lambda: 1_700_000_000.0,
+            label_resolver=_fake_labels,
+        )
+        runner.start()
+        try:
+            self.assertTrue(
+                _wait_until(lambda: len(sockets) == 1 and bool(sockets[0].sent))
+            )
+            runner.set_nic("以太网")
+            # 刷新周期为 2 秒，能在 1 秒内完成重绑，说明是被 set_nic 唤醒的。
+            self.assertTrue(_wait_until(lambda: len(sockets) >= 2, timeout=1.0))
+            status = runner.status()
+            self.assertEqual(status["nic"], "以太网")
+            self.assertEqual(status["active_nic"], "以太网")
+            self.assertEqual(status["local_ip"], "10.0.0.8")
+            self.assertEqual(status["broadcast"], "10.0.0.255")
+            self.assertTrue(sockets[0].closed)
+            self.assertEqual(sockets[1].bound, ("10.0.0.8", 0))
+        finally:
+            runner.stop()
+
+    def test_stop_wakes_paused_runner_promptly(self):
+        """暂停中的线程必须被 stop 立即唤醒，不能挂到 join 的 5 秒超时。"""
+        runner = MetricsRunner(
+            refresh_s=1.0,
+            resolve_endpoint=lambda _nic: ("WLAN", "192.168.1.25", "192.168.1.255"),
+            collector_factory=lambda _nic: FakeCollector(),
+            socket_factory=lambda local_ip: _bind_fake_socket(local_ip),
+            wall_clock=lambda: 1_700_000_000.0,
+            label_resolver=_fake_labels,
+        )
+        runner.set_paused(True)
+        runner.start()
+        try:
+            self.assertTrue(_wait_until(lambda: runner.status()["running"]))
+            time.sleep(0.05)
+            started_at = time.monotonic()
+            runner.stop()
+            self.assertLess(time.monotonic() - started_at, 1.0)
+        finally:
+            runner.stop()
+        self.assertFalse(runner.status()["running"])
+
     def test_runner_sends_and_pauses_cleanly(self):
         """发送目标、协议内容正确；暂停后立即停发，停止后关闭套接字。"""
         endpoint = ("WLAN", "192.168.1.25", "192.168.1.255")
@@ -375,6 +525,71 @@ class MetricsRunnerTests(unittest.TestCase):
         self.assertEqual(sequences, sorted(sequences))
         self.assertEqual(sequences[0], 0)
 
+    def test_send_failure_clears_endpoint_and_recovers(self):
+        """发送 OSError 必须记录原因、关闭套接字并清空端点，下一拍自动恢复。"""
+        endpoint = ("WLAN", "192.168.1.25", "192.168.1.255")
+        sockets: list[FakeSocket] = []
+
+        def make_socket(local_ip: str) -> FakeSocket:
+            # 只让第一个套接字失败一次，之后恢复发送，验证重试链路完整可走通。
+            sockets.append(_bind_fake_socket(local_ip, fail_first=0 if sockets else 1))
+            return sockets[-1]
+
+        runner = MetricsRunner(
+            refresh_s=0.05,
+            resolve_endpoint=lambda _nic: endpoint,
+            collector_factory=lambda _nic: FakeCollector(),
+            socket_factory=make_socket,
+            wall_clock=lambda: 1_700_000_000.0,
+            label_resolver=_fake_labels,
+        )
+        runner.start()
+        try:
+            self.assertTrue(
+                _wait_until(lambda: runner.status()["last_error"] is not None)
+            )
+            status = runner.status()
+            self.assertIn("发送失败", status["last_error"])
+            self.assertEqual(status["sent"], 0)
+            self.assertIsNone(status["active_nic"])
+            self.assertIsNone(status["local_ip"])
+            self.assertIsNone(status["broadcast"])
+            self.assertTrue(sockets[0].closed)
+
+            self.assertTrue(
+                _wait_until(lambda: len(sockets) >= 2 and bool(sockets[-1].sent))
+            )
+            self.assertTrue(
+                _wait_until(lambda: runner.status()["last_error"] is None)
+            )
+        finally:
+            runner.stop()
+        # stop() 已 join 线程，此处两份计数不会再变化，可以安全比对。
+        self.assertEqual(runner.status()["sent"], len(sockets[-1].sent))
+        self.assertGreaterEqual(runner.status()["sent"], 1)
+
+    def test_status_exposes_stable_key_set(self):
+        """status() 的键集合是界面契约：只能新增，不能改名或消失。"""
+        runner = MetricsRunner()
+        try:
+            self.assertEqual(
+                set(runner.status()),
+                {
+                    "running",
+                    "paused",
+                    "refresh_s",
+                    "nic",
+                    "active_nic",
+                    "local_ip",
+                    "broadcast",
+                    "seq",
+                    "sent",
+                    "last_error",
+                },
+            )
+        finally:
+            runner.stop()
+
     def test_set_refresh_s_clamps_and_rejects_invalid(self):
         """刷新间隔按 0.2–2.5 秒收敛；非正数与非有限值直接拒绝。"""
         runner = MetricsRunner()
@@ -390,6 +605,21 @@ class MetricsRunnerTests(unittest.TestCase):
                         runner.set_refresh_s(bad)
         finally:
             runner.stop()
+
+    def test_constructor_validation_rejects_bad_inputs(self):
+        """非法刷新间隔、端口与网卡名必须在构造期拒绝，避免线程起来才崩。"""
+        for bad in (0, -1, float("nan"), float("inf"), True, "1.0", None):
+            with self.subTest(refresh_s=bad):
+                with self.assertRaises(ValueError):
+                    MetricsRunner(refresh_s=bad)
+        for bad in (0, 65536, -1, True, "8765", None):
+            with self.subTest(port=bad):
+                with self.assertRaises(ValueError):
+                    MetricsRunner(port=bad)
+        for bad in ("", "   ", None, 123):
+            with self.subTest(nic=bad):
+                with self.assertRaises(ValueError):
+                    MetricsRunner(nic=bad)
 
     def test_stop_is_idempotent_and_start_after_stop_works(self):
         """重复 stop 不报错；停止后再次 start 可恢复发送。"""

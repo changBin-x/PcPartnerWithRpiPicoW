@@ -53,9 +53,32 @@ _VIRTUAL_HINTS = (
     "tap",
     "docker",
     "veth",
+    # 代理/组网类 TUN 网卡：它们会把默认路由劫持到 198.18.0.0/15 等虚拟网段。
+    "clash",
+    "mihomo",
+    "sing-box",
+    "v2ray",
+    "nekoray",
+    "sstap",
+    "wintun",
 )
 # 无线网卡关键字：有线网卡在自动选择时额外加 10 分，优先有线链路。
 _WIRELESS_HINTS = ("wi-fi", "wifi", "wlan", "wireless", "无线")
+# 自动选网时跳过的非局域网网段：
+# - 198.18.0.0/15 是 RFC 2544 网络互连基准测试段，Clash/Mihomo 等 TUN 代理
+#   默认把虚拟网卡设成 198.18.0.1 并抢占默认路由；
+# - 100.64.0.0/10 是运营商级 NAT 共享地址段，Tailscale 等组网工具常用；
+# - 169.254.0.0/16 是链路本地地址，说明网卡没有拿到真实的 DHCP 租约。
+# 这些网卡仍可被用户显式点名使用，只是不参与 "auto" 打分。
+_NON_LAN_NETWORKS = tuple(
+    ipaddress.IPv4Network(network)
+    for network in ("198.18.0.0/15", "100.64.0.0/10", "169.254.0.0/16")
+)
+# RFC 1918 私有地址段：真正的家庭/办公局域网，自动选择时额外加权。
+_LAN_NETWORKS = tuple(
+    ipaddress.IPv4Network(network)
+    for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
 # 连续失败后的重试等待时间，最后一档封顶。
 _BACKOFF_SECONDS = (0.5, 1.0, 2.0, 5.0)
 
@@ -87,6 +110,28 @@ def _is_wireless_interface(name: str) -> bool:
     """
     lowered = str(name).strip().lower()
     return any(hint in lowered for hint in _WIRELESS_HINTS)
+
+
+def _is_auto_address(address: str) -> bool:
+    """判断本机 IPv4 是否可以参与自动选网。
+
+    Args:
+        address: 网卡上的 IPv4 地址字符串。
+
+    Returns:
+        ``True`` 表示这是常规局域网地址，可以参与 "auto" 打分。未指定、
+        回环、组播地址，以及 ``198.18.0.0/15``（TUN 代理基准测试段）、
+        ``100.64.0.0/10``（运营商级 NAT）、``169.254.0.0/16``（链路本地）
+        网段内的地址一律返回 ``False``：它们要么根本发不到局域网，要么只是
+        代理软件抢占默认路由的产物。
+    """
+    try:
+        parsed = ipaddress.IPv4Address(address)
+    except (ipaddress.AddressValueError, ValueError):
+        return False
+    if parsed.is_unspecified or parsed.is_loopback or parsed.is_multicast:
+        return False
+    return not any(parsed in network for network in _NON_LAN_NETWORKS)
 
 
 def _default_route_ip() -> str | None:
@@ -125,8 +170,10 @@ def _ipv4_candidates(*, include_virtual: bool = False) -> list[tuple[str, str, s
     """枚举可用于广播的网卡、本机 IPv4 与定向广播地址。
 
     Args:
-        include_virtual: 为 ``True`` 时保留虚拟/隧道网卡，供用户显式指定；
-            自动选择固定使用 ``False``。
+        include_virtual: 为 ``True`` 时保留虚拟/隧道网卡与虚拟网段地址，供
+            用户显式指定；自动选择固定使用 ``False``，除按名称过滤外还会跳过
+            ``_NON_LAN_NETWORKS`` 中的地址，避免 Clash 之类改名的 TUN 网卡
+            混入候选。
 
     Returns:
         按网卡名排序的 ``(名称, 本机 IPv4, 广播地址)`` 列表。每张网卡只取
@@ -163,6 +210,8 @@ def _ipv4_candidates(*, include_virtual: bool = False) -> list[tuple[str, str, s
                 broadcast = get_broadcast_address(address, netmask)
             except ValueError:
                 continue
+            if not include_virtual and not _is_auto_address(address):
+                continue
             candidates.append((name, address, broadcast))
             break
     return candidates
@@ -173,7 +222,8 @@ def list_available_interfaces() -> list[str]:
 
     Returns:
         已排序的网卡名列表；过滤掉未启用、虚拟/隧道以及没有合法 IPv4
-        地址的适配器。没有可用网卡时返回空列表。
+        地址的适配器，也过滤掉只剩 ``198.18.0.0/15``、``100.64.0.0/10``、
+        ``169.254.0.0/16`` 地址的伪局域网网卡。没有可用网卡时返回空列表。
 
     Raises:
         RuntimeError: 无法读取网卡信息时抛出。
@@ -184,10 +234,15 @@ def list_available_interfaces() -> list[str]:
 def select_active_interface(preferred_nic: str = "auto") -> tuple[str, str, str]:
     """选择本次广播使用的网卡、源地址与子网广播地址。
 
-    自动模式按两条规则打分：本机地址等于默认路由源地址 ``+100``，非无线
-    网卡 ``+10``。分数最高者胜出，同分时取名称排序靠前者，保证每次结果
-    可复现。显式指定网卡时直接使用该网卡（允许 VPN 等虚拟网卡，因为这是
-    使用者明确指定的路径）。
+    自动模式的候选先按名称排除虚拟/隧道适配器，再按地址排除 TUN 代理常用
+    的 ``198.18.0.0/15``、运营商级 NAT ``100.64.0.0/10`` 与链路本地
+    ``169.254.0.0/16``，因此即使 Clash 之类把网卡改成无法识别的名字，也不
+    会抢走默认路由。打分规则：RFC 1918 局域网地址 ``+1``，本机地址等于默认
+    路由源地址 ``+100``，非无线网卡 ``+10``。分数最高者胜出，同分时取名称
+    排序靠前者，保证每次结果可复现。
+
+    显式指定网卡时直接使用该网卡（允许 VPN、TUN 等虚拟网卡，因为这是使用者
+    明确指定的路径），不做上述过滤。
 
     Args:
         preferred_nic: 网卡名称；``"auto"`` 或空字符串表示自动选择。
@@ -219,6 +274,12 @@ def select_active_interface(preferred_nic: str = "auto") -> tuple[str, str, str]
     best_score = -1
     for candidate in candidates:
         score = 0
+        # 优先 RFC 1918 私有地址：候选虽已排除隧道网段，但仍可能混入公网地址。
+        address = ipaddress.IPv4Address(candidate[1])
+        if any(address in network for network in _LAN_NETWORKS):
+            score += 1
+        # 只有落在候选（即非虚拟、非隧道网段）上的默认路由地址才值得重奖，
+        # 避免 TUN 网卡把系统默认路由抢走时把分数加给错误目标。
         if route_ip is not None and candidate[1] == route_ip:
             score += 100
         if not _is_wireless_interface(candidate[0]):
@@ -296,8 +357,9 @@ class MetricsRunner:
 
     每一拍先解析网卡，若网卡名或本机 IPv4 变化就重建套接字（采集器只在
     网卡名变化时重建）；随后采样、编码并发送一个 UDP 数据报。所有等待都
-    使用同一个可唤醒事件，因此暂停、恢复、改频、换网卡与停止都会立即
-    生效，不需要等满一个刷新周期。
+    基于同一把锁上的条件变量，并由只增不减的状态序号消除丢失唤醒：暂停、
+    恢复、改频、换网卡与停止都会立即生效，不需要等满一个刷新周期，也不会
+    在“刚检查完状态、还没开始等待”的缝隙里错过通知。
 
     ``MetricsCollector`` 首次调用只建立基线并返回 ``None``，此时不会发送
     数据包。采集或发送失败只记录到 ``status()["last_error"]`` 并按退避
@@ -357,7 +419,8 @@ class MetricsRunner:
         self._monotonic = monotonic or time.monotonic
 
         self._lock = threading.Lock()
-        self._wake = threading.Event()
+        self._cv = threading.Condition(self._lock)
+        self._state_seq = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -387,12 +450,15 @@ class MetricsRunner:
     def stop(self) -> None:
         """请求线程退出并等待其关闭套接字。
 
-        可重复调用；线程最多等待 5 秒，避免界面退出时无限阻塞。
+        可重复调用；线程最多等待 5 秒，避免界面退出时无限阻塞。停止信号
+        会在锁内递增状态序号并唤醒条件变量，因此哪怕线程正停在“暂停”分支
+        上，也会立刻返回而不是挂到 join 超时。
         """
         with self._lock:
             thread = self._thread
-        self._stop.set()
-        self._wake.set()
+            self._stop.set()
+            self._state_seq += 1
+            self._cv.notify_all()
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=5.0)
 
@@ -409,7 +475,8 @@ class MetricsRunner:
             raise ValueError("暂停状态必须是布尔值")
         with self._lock:
             self._paused = paused
-        self._wake.set()
+            self._state_seq += 1
+            self._cv.notify_all()
 
     def set_refresh_s(self, refresh_s: float) -> float:
         """设置刷新间隔并立即唤醒线程。
@@ -432,7 +499,8 @@ class MetricsRunner:
         effective = min(max(interval, MIN_REFRESH_SECONDS), MAX_REFRESH_SECONDS)
         with self._lock:
             self._refresh_s = effective
-        self._wake.set()
+            self._state_seq += 1
+            self._cv.notify_all()
         return effective
 
     def set_nic(self, nic: str) -> None:
@@ -448,7 +516,8 @@ class MetricsRunner:
             raise ValueError("网卡名称必须是非空字符串，自动选择请使用 auto")
         with self._lock:
             self._nic = nic.strip()
-        self._wake.set()
+            self._state_seq += 1
+            self._cv.notify_all()
 
     def status(self) -> dict[str, Any]:
         """返回线程状态与最近一次运行结果的快照。
@@ -483,25 +552,21 @@ class MetricsRunner:
 
         try:
             while not self._stop.is_set():
-                self._wake.clear()
-                paused, nic, interval = self._snapshot_controls()
+                paused, nic, interval, seen_seq = self._snapshot_controls()
                 if paused:
                     # 暂停期间不采样也不发送。恢复、换网卡、改频或停止都会
-                    # set 事件，因此这里不需要超时轮询。
-                    self._wake.wait()
+                    # 递增状态序号并唤醒，因此这里不需要超时轮询。
+                    self._wait_for_state(seen_seq, None)
                     continue
 
                 try:
                     candidate = self._resolve_endpoint(nic)
                 except (RuntimeError, OSError, ValueError, psutil.Error) as exc:
                     failures += 1
-                    self._close_socket(udp_socket)
-                    udp_socket = None
-                    endpoint = None
-                    collector = None
-                    collector_nic = None
-                    self._record_error(f"网卡解析失败：{exc}")
-                    self._wake.wait(timeout=_backoff_delay(failures))
+                    endpoint, udp_socket, collector, collector_nic = (
+                        self._handle_step_error(udp_socket, f"网卡解析失败：{exc}")
+                    )
+                    self._wait_for_state(seen_seq, _backoff_delay(failures))
                     continue
 
                 if candidate != endpoint or udp_socket is None:
@@ -509,13 +574,12 @@ class MetricsRunner:
                         replacement = self._socket_factory(candidate[1])
                     except (OSError, ValueError) as exc:
                         failures += 1
-                        self._close_socket(udp_socket)
-                        udp_socket = None
-                        endpoint = None
-                        collector = None
-                        collector_nic = None
-                        self._record_error(f"广播套接字绑定失败：{exc}")
-                        self._wake.wait(timeout=_backoff_delay(failures))
+                        endpoint, udp_socket, collector, collector_nic = (
+                            self._handle_step_error(
+                                udp_socket, f"广播套接字绑定失败：{exc}"
+                            )
+                        )
+                        self._wait_for_state(seen_seq, _backoff_delay(failures))
                         continue
                     self._close_socket(udp_socket)
                     udp_socket = replacement
@@ -527,13 +591,12 @@ class MetricsRunner:
                         collector = self._collector_factory(endpoint[0])
                     except (ValueError, OSError, psutil.Error) as exc:
                         failures += 1
-                        self._close_socket(udp_socket)
-                        udp_socket = None
-                        endpoint = None
-                        collector = None
-                        collector_nic = None
-                        self._record_error(f"采集器初始化失败：{exc}")
-                        self._wake.wait(timeout=_backoff_delay(failures))
+                        endpoint, udp_socket, collector, collector_nic = (
+                            self._handle_step_error(
+                                udp_socket, f"采集器初始化失败：{exc}"
+                            )
+                        )
+                        self._wait_for_state(seen_seq, _backoff_delay(failures))
                         continue
                     collector_nic = endpoint[0]
 
@@ -544,13 +607,10 @@ class MetricsRunner:
                     # 网卡消失或计数器读取失败：丢弃当前套接字，下一拍重新
                     # 解析网卡，避免持续往失效接口发送。
                     failures += 1
-                    self._close_socket(udp_socket)
-                    udp_socket = None
-                    endpoint = None
-                    collector = None
-                    collector_nic = None
-                    self._record_error(f"采样失败：{exc}")
-                    self._wake.wait(timeout=_backoff_delay(failures))
+                    endpoint, udp_socket, collector, collector_nic = (
+                        self._handle_step_error(udp_socket, f"采样失败：{exc}")
+                    )
+                    self._wait_for_state(seen_seq, _backoff_delay(failures))
                     continue
 
                 if sample is not None:
@@ -563,13 +623,10 @@ class MetricsRunner:
                         self._record_error(f"数据包无效：{exc}")
                     except OSError as exc:
                         failures += 1
-                        self._close_socket(udp_socket)
-                        udp_socket = None
-                        endpoint = None
-                        collector = None
-                        collector_nic = None
-                        self._record_error(f"发送失败：{exc}")
-                        self._wake.wait(timeout=_backoff_delay(failures))
+                        endpoint, udp_socket, collector, collector_nic = (
+                            self._handle_step_error(udp_socket, f"发送失败：{exc}")
+                        )
+                        self._wait_for_state(seen_seq, _backoff_delay(failures))
                         continue
                     else:
                         failures = 0
@@ -577,7 +634,7 @@ class MetricsRunner:
 
                 remaining = interval - (self._monotonic() - started_at)
                 if remaining > 0:
-                    self._wake.wait(timeout=remaining)
+                    self._wait_for_state(seen_seq, remaining)
         finally:
             self._close_socket(udp_socket)
 
@@ -635,15 +692,73 @@ class MetricsRunner:
         }
         return self._labels
 
-    def _snapshot_controls(self) -> tuple[bool, str, float]:
-        """在一次加锁中读取暂停状态、网卡与刷新间隔。"""
+    def _snapshot_controls(self) -> tuple[bool, str, float, int]:
+        """在一次加锁中读取暂停状态、网卡、刷新间隔与状态序号。
+
+        Returns:
+            ``(暂停中, 网卡名, 刷新间隔, 状态序号)``。状态序号要在本轮工作
+            开始前取走并交给 :meth:`_wait_for_state`，任何控制调用都会递增
+            它，从而保证本轮结束后的等待不会错过通知。
+        """
         with self._lock:
-            return self._paused, self._nic, self._refresh_s
+            return self._paused, self._nic, self._refresh_s, self._state_seq
+
+    def _wait_for_state(self, seen_seq: int, timeout: float | None) -> None:
+        """等待控制状态变化、停止信号或超时。
+
+        调用前记录的状态序号 ``seen_seq`` 用于消除丢失唤醒：若 ``stop``、
+        ``set_paused``、``set_refresh_s`` 或 ``set_nic`` 恰好发生在“检查状态”
+        与“进入等待”之间，序号已经变化，本函数立即返回而不是睡满超时。
+
+        调用方不得已经持有 ``self._lock``：条件变量与它共用同一把锁，重复
+        获取会死锁。
+
+        Args:
+            seen_seq: 进入本轮工作前记录的 ``_state_seq``。
+            timeout: 最长等待秒数；``None`` 表示一直等到状态变化或停止。
+        """
+        with self._cv:
+            while not self._stop.is_set() and self._state_seq == seen_seq:
+                if not self._cv.wait(timeout):
+                    return
+
+    def _handle_step_error(
+        self, udp_socket: socket.socket | None, message: str
+    ) -> tuple[None, None, None, None]:
+        """统一处理单拍失败：关闭套接字、清空端点、记录原因。
+
+        顺序刻意先清理资源再记录错误：观察者一旦在 ``status()`` 里看到
+        ``last_error``，就同时能看到 ``active_nic``/``local_ip``/
+        ``broadcast`` 已清空，不会读到“报错了但仍展示旧网卡”的中间状态。
+
+        Args:
+            udp_socket: 当前套接字；``None`` 时只做状态清理。
+            message: 写入 ``status()["last_error"]`` 的中文失败原因。
+
+        Returns:
+            固定返回 ``(None, None, None, None)``，供调用方一次性重置
+            ``endpoint``、套接字、采集器与采集器网卡名，避免在主循环里
+            重复四段相同的清理代码。
+        """
+        self._close_socket(udp_socket)
+        self._clear_endpoint()
+        self._record_error(message)
+        return (None, None, None, None)
 
     def _publish_endpoint(self, endpoint: tuple[str, str, str]) -> None:
         """把当前生效的网卡、源地址与广播地址写入状态快照。"""
         with self._lock:
             self._active_nic, self._local_ip, self._broadcast = endpoint
+
+    def _clear_endpoint(self) -> None:
+        """清空已发布的网卡、源地址与广播地址。
+
+        失败后旧端点已经失效，继续展示会让界面误以为还在往原网卡发送。
+        """
+        with self._lock:
+            self._active_nic = None
+            self._local_ip = None
+            self._broadcast = None
 
     def _record_error(self, message: str) -> None:
         """记录最近一次失败原因，供界面展示。"""
