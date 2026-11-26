@@ -70,7 +70,7 @@ class CompanionSettingsTests(unittest.TestCase):
         self.assertTrue(settings.installed_at)
         self.assertFalse(hasattr(settings, "amap_key_opt"))
 
-        updated = replace(settings, nic="WLAN")
+        updated = replace(settings, nic="WLAN", theme=3)
         written_path = save_settings(updated, self.settings_path)
 
         self.assertEqual(written_path, self.settings_path)
@@ -185,7 +185,7 @@ class CompanionSettingsTests(unittest.TestCase):
 
     def test_whitelisted_values_are_accepted(self):
         """白名单内的主题、刷新间隔与天气间隔必须原样保留。"""
-        for theme in (1, 2):
+        for theme in (0, 1, 2, 3, 4):
             with self.subTest(theme=theme):
                 self.settings_path.write_text(
                     json.dumps({"theme": theme}), encoding="utf-8"
@@ -209,7 +209,7 @@ class CompanionSettingsTests(unittest.TestCase):
                 self.assertEqual(load_settings(self.settings_path).wx_min, wx_min)
 
         # 白名单之外的主题编号必须回退 0，避免界面拿到未定义主题。
-        for theme in (3, 4):
+        for theme in (-1, 5, 99):
             with self.subTest(out_of_range_theme=theme):
                 self.settings_path.write_text(
                     json.dumps({"theme": theme}), encoding="utf-8"
