@@ -21,6 +21,8 @@ enum {
   kDhcpClientPort = 68,      /**< DHCP 客户端接收端口 */
   kDhcpBootRequest = 1,      /**< BOOTP 请求方向 */
   kDhcpBootReply = 2,        /**< BOOTP 应答方向 */
+  kDhcpHtypeEthernet = 1,    /**< 以太网硬件类型 */
+  kDhcpHlenEthernet = 6,     /**< 以太网 MAC 长度 */
   kDhcpBaseIpLastOctet = 16, /**< 租约池起始末段（192.168.4.16..23） */
   kDhcpLeaseTimeSeconds = 86400u, /**< 租约时长（24 小时，单位秒） */
   kDhcpTypeDiscover = 1,          /**< DHCPDISCOVER */
@@ -62,7 +64,7 @@ _Static_assert(sizeof(DhcpMsg) == 548u, "DhcpMsg 总长必须为 548 字节");
 /**
  * @brief 在有界 TLV 选项区中查找指定选项号。
  *
- * 严格校验证长与边界，跳过 0（Pad）并在 255（End）或截断处安全停止。
+ * 严格校验长度与边界，跳过 0（Pad）并在 255（End）或截断处安全停止。
  *
  * @param opt       指向 Magic Cookie 之后的选项起始字节。
  * @param opt_bytes 选项区有效字节数。
@@ -144,7 +146,14 @@ static void dhcp_server_recv(void* arg, struct udp_pcb* pcb, struct pbuf* p,
   const u16_t copied = pbuf_copy_partial(p, &msg, (u16_t)sizeof(msg), 0);
   pbuf_free(p);
 
-  if ((size_t)copied < min_len || msg.op != kDhcpBootRequest) {
+  if ((size_t)copied < min_len || msg.op != kDhcpBootRequest ||
+      msg.htype != kDhcpHtypeEthernet || msg.hlen != kDhcpHlenEthernet) {
+    return;
+  }
+
+  /* 拒绝全零客户端 MAC，防止污染租约表空槽判定。 */
+  static const uint8_t kZeroMac[6] = {0};
+  if (memcmp(msg.chaddr, kZeroMac, 6) == 0) {
     return;
   }
 
@@ -161,7 +170,8 @@ static void dhcp_server_recv(void* arg, struct udp_pcb* pcb, struct pbuf* p,
 
   uint8_t* opt = msg.options + 4;
   uint8_t* msg_type_opt = opt_find(opt, opt_bytes, kDhcpOptMsgType);
-  if (msg_type_opt == NULL || msg_type_opt[1] < 1u) {
+  /* RFC 2132 规定选项 53（Message Type）长度必须恰好为 1 字节。 */
+  if (msg_type_opt == NULL || msg_type_opt[1] != 1u) {
     return;
   }
 
@@ -177,7 +187,6 @@ static void dhcp_server_recv(void* arg, struct udp_pcb* pcb, struct pbuf* p,
 
   /* 先复用该 MAC 已有槽位，否则取首个空槽；满池时回绕覆盖槽位 0。 */
   int yi = -1;
-  static const uint8_t kZeroMac[6] = {0};
   for (int i = 0; i < kDhcpServerMaxLeases; ++i) {
     if (memcmp(d->lease[i].mac, msg.chaddr, 6) == 0) {
       yi = i;
@@ -192,7 +201,16 @@ static void dhcp_server_recv(void* arg, struct udp_pcb* pcb, struct pbuf* p,
   }
   memcpy(d->lease[yi].mac, msg.chaddr, 6);
 
+  /* 按 RFC 2131 清理应答报文中的请求残留字段。 */
   msg.op = kDhcpBootReply;
+  msg.hops = 0u;
+  msg.secs = 0u;
+  if (reply_type == kDhcpTypeOffer) {
+    memset(msg.ciaddr, 0, sizeof(msg.ciaddr));
+  }
+  memset(msg.siaddr, 0, sizeof(msg.siaddr));
+  memset(msg.sname, 0, sizeof(msg.sname));
+  memset(msg.file, 0, sizeof(msg.file));
   memcpy(msg.yiaddr, &d->ip.addr, 4);
   msg.yiaddr[3] = (uint8_t)(kDhcpBaseIpLastOctet + yi);
 

@@ -146,7 +146,7 @@ static void test_bad_ssid_rejected_without_attempt_penalty(void) {
   assert(portal.wrong_attempts == 0u);
 }
 
-/** @brief 用例 4 & 5：错 4 次递减 left，第 5 次锁定，锁定后正确码仍拒绝。 */
+/** @brief 用例 4 & 5：错 4 次递减 left，第 5 次锁定，锁定后仍允许 scan。 */
 static void test_otp_lockout_and_persistence(void) {
   SoftapPortal portal;
   SoftapPortalAction action;
@@ -158,10 +158,11 @@ static void test_otp_lockout_and_persistence(void) {
       "{\"prv\":\"set_wifi\",\"ssid\":\"Home\",\"psk\":\"12345678\","
       "\"otp\":\"000000\"}",
       "{\"prv\":\"set_wifi\",\"ssid\":\"Home\",\"psk\":\"12345678\","
-      "\"otp\":\"58341\"}",
+      "\"otp\":\"12345a\"}",
       "{\"prv\":\"set_wifi\",\"ssid\":\"Home\",\"psk\":\"12345678\","
-      "\"otp\":-1}",
-      "{\"prv\":\"set_wifi\",\"ssid\":\"Home\",\"psk\":\"12345678\"}",
+      "\"otp\":1234.5}",
+      "{\"prv\":\"set_wifi\",\"ssid\":\"Home\",\"psk\":\"12345678\","
+      "\"otp\":1000000}",
   };
 
   for (int i = 0; i < 4; ++i) {
@@ -180,8 +181,7 @@ static void test_otp_lockout_and_persistence(void) {
 
   /* 第 5 次错误触发锁定。 */
   const char* fifth_bad =
-      "{\"prv\":\"set_wifi\",\"ssid\":\"Home\",\"psk\":\"12345678\","
-      "\"otp\":\"999999\"}";
+      "{\"prv\":\"set_wifi\",\"ssid\":\"Home\",\"psk\":\"12345678\"}";
   assert(softap_portal_logic_handle_json(&portal, fifth_bad, strlen(fifth_bad),
                                          resp, sizeof(resp), &action));
   assert(action.type == kSoftapActionLockedOut);
@@ -198,9 +198,16 @@ static void test_otp_lockout_and_persistence(void) {
   assert(action.type == kSoftapActionNone);
   assert(portal.locked_out);
   assert(strstr(resp, "\"err\":\"locked\"") != NULL);
+
+  /* 锁定期间只读 scan 指令仍允许执行。 */
+  const char* scan_cmd = "{\"prv\":\"scan\"}";
+  assert(softap_portal_logic_handle_json(&portal, scan_cmd, strlen(scan_cmd),
+                                         resp, sizeof(resp), &action));
+  assert(action.type == kSoftapActionScan);
+  assert(strcmp(resp, "{\"prv\":\"ack\",\"cmd\":\"scan\"}") == 0);
 }
 
-/** @brief 用例 6：合法 set_wifi（WPA2、开放网络、数字 OTP）与错次清零。 */
+/** @brief 用例 6：合法 set_wifi（WPA2、开放网络、数字 0/普通 OTP）与清零。 */
 static void test_valid_set_wifi_variants(void) {
   SoftapPortal portal;
   SoftapPortalAction action;
@@ -278,9 +285,21 @@ static void test_valid_set_wifi_variants(void) {
   assert(action.type == kSoftapActionConnect);
   assert(strcmp(action.ssid, ssid32) == 0);
   assert(strcmp(action.psk, psk63) == 0);
+
+  /* 6d. 数字 0 必须匹配补零后的 "000000"。 */
+  softap_portal_logic_init(&portal, "00FF", 1000000u);
+  assert(strcmp(portal.otp, "000000") == 0);
+  const char* ok_zero_otp =
+      "{\"prv\":\"set_wifi\",\"ssid\":\"ZeroNet\",\"psk\":\"12345678\","
+      "\"otp\":0}";
+  assert(softap_portal_logic_handle_json(
+      &portal, ok_zero_otp, strlen(ok_zero_otp), resp, sizeof(resp), &action));
+  assert(action.type == kSoftapActionConnect);
+  assert(strcmp(action.ssid, "ZeroNet") == 0);
+  assert(strcmp(action.psk, "12345678") == 0);
 }
 
-/** @brief 用例 7 & 8：禁止网络恢复出厂、未知指令与畸形报文拒绝。 */
+/** @brief 用例 7 & 8：禁止恢复出厂、未知指令、内嵌 NUL 与畸形报文拒绝。 */
 static void test_forbidden_unknown_and_malformed(void) {
   SoftapPortal portal;
   SoftapPortalAction action;
@@ -302,7 +321,7 @@ static void test_forbidden_unknown_and_malformed(void) {
   assert(action.type == kSoftapActionNone);
   assert(strstr(resp, "\"err\":\"unknown_cmd\"") != NULL);
 
-  /* 畸形 JSON、尾部垃圾、内嵌 NUL、非对象、缺 prv 均返回 false。 */
+  /* 畸形 JSON、尾部垃圾、非对象、缺 prv 均返回 false。 */
   const char* invalid_cases[] = {
       "not json",
       "{bad",
@@ -321,7 +340,22 @@ static void test_forbidden_unknown_and_malformed(void) {
                                             sizeof(resp), &action));
   }
 
-  /* 尾随内嵌 NUL 字节必须被当作尾部垃圾拒绝。 */
+  /* 开头、token 间、字符串内部与尾部的内嵌 NUL 均必须拒绝。 */
+  const char nul_start[] = "\0{\"prv\":\"scan\"}";
+  assert(!softap_portal_logic_handle_json(
+      &portal, nul_start, sizeof(nul_start) - 1u, resp, sizeof(resp), &action));
+
+  const char nul_inter[] = "{\"prv\":\"scan\"\0}";
+  assert(!softap_portal_logic_handle_json(
+      &portal, nul_inter, sizeof(nul_inter) - 1u, resp, sizeof(resp), &action));
+
+  const char nul_in_str[] =
+      "{\"prv\":\"set_wifi\",\"ssid\":\"Home\0Evil\",\"psk\":\"12345678\","
+      "\"otp\":\"583412\"}";
+  assert(!softap_portal_logic_handle_json(&portal, nul_in_str,
+                                          sizeof(nul_in_str) - 1u, resp,
+                                          sizeof(resp), &action));
+
   const char trailing_nul[] = "{\"prv\":\"scan\"}\0";
   assert(!softap_portal_logic_handle_json(&portal, trailing_nul,
                                           sizeof(trailing_nul) - 1u, resp,
@@ -342,6 +376,26 @@ static void test_forbidden_unknown_and_malformed(void) {
                                           resp, sizeof(resp), NULL));
 }
 
+/** @brief 覆盖宿主机桩函数行为，确保宿主链接与基础契约稳定。 */
+static void test_host_stubs(void) {
+  char scan_buf[64];
+
+  softap_portal_init_sync();
+  assert(!softap_portal_start());
+  assert(!softap_portal_is_active());
+  softap_portal_stop_radio_only();
+  softap_portal_stop();
+
+  memset(scan_buf, 0x5A, sizeof(scan_buf));
+  softap_portal_scan_json(scan_buf, sizeof(scan_buf));
+  assert(strcmp(scan_buf, "{\"prv\":\"scan_res\",\"aps\":[]}") == 0);
+  softap_portal_scan_json(NULL, sizeof(scan_buf));
+  softap_portal_scan_json(scan_buf, 0u);
+
+  assert(
+      !softap_portal_handle_udp("{\"prv\":\"scan\"}", 14u, 0x0104A8C0u, 8765u));
+}
+
 int main(void) {
   printf("== test_softap_portal ==\n");
   test_init_defaults_and_padding();
@@ -351,6 +405,7 @@ int main(void) {
   test_otp_lockout_and_persistence();
   test_valid_set_wifi_variants();
   test_forbidden_unknown_and_malformed();
+  test_host_stubs();
   printf("PASS: test_softap_portal\n");
   return 0;
 }
