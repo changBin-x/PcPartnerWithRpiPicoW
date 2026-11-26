@@ -78,6 +78,8 @@ class FakeSocket:
         self.probe_reply = probe_reply
         self.fail_send = False
         self.send_attempts = 0
+        self.fail_recv = False
+        self.recv_errors = 0
         self._queue = queue.Queue()
         self._timeout = 0.5
         self._lock = threading.Lock()
@@ -123,9 +125,12 @@ class FakeSocket:
         return len(data)
 
     def recvfrom(self, bufsize):
-        """从队列取数据；空队列按 10 毫秒轮询后抛超时。"""
+        """从队列取数据；按需模拟瞬时 recvfrom 错误，空队列 10ms 轮询超时。"""
         if self.closed:
             raise OSError("socket closed")
+        if self.fail_recv:
+            self.recv_errors += 1
+            raise OSError("WSAECONNRESET")
         wait = self._timeout if self._timeout is not None else 0.5
         try:
             return self._queue.get(timeout=min(wait, 0.01))
@@ -362,6 +367,23 @@ class DeviceLinkTests(unittest.TestCase):
         )
         self.assertEqual(sock.sent[-1][1], ("192.168.1.50", DEVICE_UDP_PORT))
 
+        for temp, expected_t in ((8.5, 8), (-2.5, -2), (-3.7, -4)):
+            with self.subTest(temp=temp):
+                self.link.send_weather(
+                    WeatherSnapshot(
+                        city="扬州",
+                        weather="雾",
+                        temperature=temp,
+                        wmo_code=45,
+                        compat_code=45,
+                        ts=1764000000,
+                    )
+                )
+                self.assertEqual(
+                    json.loads(sock.sent[-1][0].decode("utf-8"))["t"],
+                    expected_t,
+                )
+
         for invalid in (9, -1, True, "2", 1.5):
             with self.subTest(theme=invalid):
                 with self.assertRaises(ValueError):
@@ -469,6 +491,28 @@ class DeviceLinkTests(unittest.TestCase):
         sock.queue_datagram(_hbeat(fw="1.7.0"))
         self.assertTrue(self._wait_until(lambda: link.status().online))
         self.assertEqual(link.status().fw, "1.7.0")
+
+    def test_rx_loop_survives_transient_recvfrom_error(self):
+        """监听线程在 recvfrom 遇到瞬时 OSError（如 WSAECONNRESET）时不得退出。"""
+        sock = FakeSocket()
+        sock.fail_recv = True
+        link = DeviceLink(
+            socket_factory=lambda: sock,
+            broadcast_ip_fn=lambda: "192.168.1.255",
+            keepalive_interval_s=0.05,
+        )
+        self.addCleanup(link.close)
+
+        link.start_listener()
+        thread = link._thread
+        self.assertIsNotNone(thread)
+        self.assertTrue(self._wait_until(lambda: sock.recv_errors >= 1))
+        self.assertTrue(thread.is_alive())
+
+        sock.fail_recv = False
+        sock.queue_datagram(_hbeat(fw="1.8.0"))
+        self.assertTrue(self._wait_until(lambda: link.status().online))
+        self.assertEqual(link.status().fw, "1.8.0")
 
     def test_usb_cdc_scanner_and_prv_framing(self):
         """VID 2E8A 过滤、@PRV 行解析与串口指令噪声跳过。"""

@@ -531,10 +531,7 @@ class DeviceLink:
         temperature = float(snap.temperature)
         if not math.isfinite(temperature):
             raise ValueError("温度必须是有限数值")
-        if temperature >= 0.0:
-            rounded = int(temperature + 0.5)
-        else:
-            rounded = int(temperature - 0.5)
+        rounded = int(round(temperature))
         payload = {
             "c": "wx",
             "t": rounded,
@@ -914,7 +911,13 @@ class DeviceLink:
             except OSError:
                 if self._stop.is_set():
                     break
-                return
+                with self._lock:
+                    if self._closed:
+                        break
+                # Windows UDP 收到 ICMP Port Unreachable 会触发 WSAECONNRESET；
+                # 只要链路未关闭，短暂退避后继续监听并保留保活。
+                self._stop.wait(0.05)
+                continue
             if self._stop.is_set():
                 # 关闭时套接字可能已被另一线程释放，先退出再判断，
                 # 绝不再触碰已关闭的句柄。
