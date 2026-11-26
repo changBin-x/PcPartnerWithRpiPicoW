@@ -4,7 +4,7 @@
  *
  * 字库由 `tools/build_font_multi.py` 生成，格式见该脚本头部注释：
  * 24 字节头 + 12 条 12 字节档位记录 + UTF-8 中文顺序表 + 各档 ASCII/中文
- * 4bpp 覆盖度位图。中文只在前 6 档（6–11 px）生成，更高档位只有 ASCII。
+ * 4bpp 覆盖度位图。中文仅在 8–11 px 四档生成，其余档位只有 ASCII。
  */
 
 #ifndef PICO_FREERTOS_FIRMWARE_INCLUDE_UI_FONT_H_

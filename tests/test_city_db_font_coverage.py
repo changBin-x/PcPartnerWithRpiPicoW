@@ -9,6 +9,18 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CITIES_JSON = REPO_ROOT / "companion" / "data" / "cities.json"
 FONT_BIN = REPO_ROOT / "pico_freertos_firmware" / "assets" / "font_cn.bin"
+FONT_CHARSET_TXT = REPO_ROOT / "companion" / "data" / "font_charset.txt"
+
+# 屏上会出现的中文文案：配网页、状态提示与锁定提示。
+UI_STRINGS = (
+    "桌面伴侣",
+    "等待连接热点或 USB",
+    "配对码错 5 次 已锁定",
+    "正在尝试连接 Wi-Fi...",
+    "配对码错误 请重试",
+    "天气暂不可用",
+    "长按按键 3 秒重新进入",
+)
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -45,6 +57,26 @@ def read_font_charset(path: Path) -> set[str]:
     if len(raw) < cjk_count:
         raise AssertionError(f"字符集条目数不足: {len(raw)} < {cjk_count}")
     return set(raw[:cjk_count])
+
+
+def read_charset_text(path: Path) -> set[str]:
+    """读取生成脚本导出的字符集清单（companion/data/font_charset.txt）。
+
+    Args:
+        path: 字符集文本路径，内容是一串不含分隔符的汉字。
+
+    Returns:
+        清单中的汉字集合。
+
+    Raises:
+        AssertionError: 文件不存在或内容为空。
+    """
+    if not path.exists():
+        raise AssertionError(f"缺少字符集清单: {path}")
+    text = path.read_text(encoding="utf-8")
+    if not text:
+        raise AssertionError(f"字符集清单为空: {path}")
+    return set(text)
 
 
 class CityDbTests(unittest.TestCase):
@@ -97,6 +129,38 @@ class CityDbTests(unittest.TestCase):
         for word in ("扬州", "株洲", "邯郸", "蚌埠", "吕梁", "衢州", "亳州", "濮阳", "日喀则"):
             for ch in word:
                 self.assertIn(ch, charset, f"字库缺少汉字: {ch} ({word})")
+
+    def test_all_cities_and_provision_strings_covered_by_font(self):
+        """字库必须覆盖全部城市简称、配网/天气词表与屏内中文字面量。
+
+        生成脚本的 PROVISION_CJK / WEATHER_EXTRA_CJK 与字符集清单、二进制字库
+        三者必须一致；任何一处漏字都会让屏上出现 '?' 或空格。
+        """
+        from tools.build_font_multi import PROVISION_CJK, WEATHER_EXTRA_CJK
+
+        payload = json.loads(CITIES_JSON.read_text(encoding="utf-8"))
+        required = set(PROVISION_CJK) | set(WEATHER_EXTRA_CJK)
+        for prov in payload["provinces"]:
+            required.update(prov["short"])
+            for city in prov["cities"]:
+                required.update(city["c"])
+        for text in UI_STRINGS:
+            required.update(text)
+        # 只有非 ASCII 字符落在中文字块里。
+        required = {ch for ch in required if ord(ch) >= 128}
+
+        embedded = read_font_charset(FONT_BIN)
+        manifest = read_charset_text(FONT_CHARSET_TXT)
+        self.assertEqual(
+            manifest,
+            embedded,
+            "font_charset.txt 与 font_cn.bin 内嵌字符集不一致，请重新生成字库",
+        )
+        missing = "".join(sorted(required - embedded))
+        self.assertFalse(
+            missing,
+            f"字库缺少 {len(missing)} 个汉字: {missing}（城市库/配网词表/屏内文案）",
+        )
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ Sans Mono，其 advance 恰好 0.6 em，与下方 ascii_advance() 的取整一�
 """
 
 import argparse
+import json
 import struct
 import sys
 from pathlib import Path
@@ -28,9 +29,11 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 TIERS = (6, 7, 8, 9, 10, 11, 14, 15, 17, 18, 24, 26)
-# 6–11 px 供旧版式与其余四套流派使用；14 px 是 v3 字阶的中文主力档。
-# 15 px 以上仍是纯数字与拉丁字母，不生成中文块（省 Flash）。
-CJK_TIERS = frozenset((6, 7, 8, 9, 10, 11, 14))
+# 14 px 以上的档位只画数字与拉丁字母，中文块只在下面四档生成。
+# 经核查 ui_render.c：中文字面量只出现在 8/10/11 px，9 px 供农历字符串，
+# 14 px 及以上都是数值与 ASCII；裁剪为 4 档后每汉字 184 字节
+# （32+41+50+61），比旧的 7 档方案更省 Flash。
+CJK_TIERS = frozenset((8, 9, 10, 11))
 ASCII_FIRST = 32
 ASCII_LAST = 126
 RENDER_SCALE = 4
@@ -45,6 +48,17 @@ DESIGN_CJK = (
     "一七上下丙东主二云五今令件任休传位体俗信值充兆八公内农况准初制功务动包区十午占卡历双反发口号吉同喂器在城堆境处备天头字存宁完定实对就峰巡市常干年广序应度延异待微心忙态成战扫护抬指接控描摄播支无日时星显晴月朗期术机标栈校核检正步毫氏民气法波测温源满点状狗率环理用监盾看眠督硬秒稳端系线终络统绪网联自节荷行触设象负转较运连迟通道遥里锁门间防阿马已"
 )
 
+# 配网页文案（ui_render.c / softap_portal.c）用到的汉字，设计稿里没有。
+PROVISION_CJK = (
+    "桌面伴侣配对码连接热点等待输入尝试错误次数已锁定长按按键重新进入"
+    "无线网络配置成功失败请检查密码正在插线或旧未同步缓存秒暂不可用"
+)
+
+# 天气预报词汇超出旧白名单的部分（build_font.WEATHER_CHINESE_CHARACTERS）。
+WEATHER_EXTRA_CJK = (
+    "晴间多云阴雾毛毛雨冻雨小雨中雨大雨小雪中雪大雪阵雪阵雨雷阵雨伴有冰雹未知中国"
+)
+
 
 def _load_base_cjk():
     """Reuse the existing weather/city whitelist so live text keeps working."""
@@ -54,10 +68,33 @@ def _load_base_cjk():
     return build_font.CHINESE_CHARACTERS
 
 
+def _load_city_cjk():
+    """Collect CJK characters from all province short names and city short names."""
+    cities_file = (
+        Path(__file__).resolve().parent.parent / "companion" / "data" / "cities.json"
+    )
+    if not cities_file.exists():
+        return set()
+    data = json.loads(cities_file.read_text(encoding="utf-8"))
+    chars = set()
+    for prov in data.get("provinces", []):
+        chars.update(prov.get("short", ""))
+        for city in prov.get("cities", []):
+            chars.update(city.get("c", ""))
+    # 只有非 ASCII 字符走中文表；ASCII 由每档独立的拉丁块负责。
+    return {ch for ch in chars if ord(ch) >= 128}
+
+
 def cjk_charset():
-    """Return the sorted union of the weather whitelist and the design text."""
-    chars = set(_load_base_cjk()) | set(DESIGN_CJK)
-    chars.discard(" ")
+    """Return the sorted union of base, design, provision, weather, and city chars."""
+    chars = (
+        set(_load_base_cjk())
+        | set(DESIGN_CJK)
+        | set(PROVISION_CJK)
+        | set(WEATHER_EXTRA_CJK)
+        | _load_city_cjk()
+    )
+    chars = {ch for ch in chars if ord(ch) >= 128}
     return "".join(sorted(chars))
 
 
@@ -249,6 +286,9 @@ def main(argv=None):
     parser.add_argument("--dump", help="CJK character to dump")
     parser.add_argument("--dump-ascii", help="ASCII character to dump")
     parser.add_argument("--dump-px", type=int, default=8)
+    parser.add_argument(
+        "--charset-out", help="Optional path to write CJK charset text"
+    )
     args = parser.parse_args(argv)
     if args.dump:
         dump(args.output, args.dump, args.dump_px)
@@ -257,6 +297,9 @@ def main(argv=None):
         ascii_dump(args.output, args.dump_ascii, args.dump_px)
         return
     size, count = build(args.cjk_font, args.ascii_font, args.output, args.cjk_index)
+    if args.charset_out:
+        Path(args.charset_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.charset_out).write_text(cjk_charset(), encoding="utf-8")
     print("wrote %d bytes, %d CJK glyphs, %d tiers" % (size, count, len(TIERS)))
 
 
