@@ -127,8 +127,15 @@ def parse_prv_response_line(line: str) -> Optional[dict[str, Any]]:
     return parsed
 
 
-def find_pico_usb_ports(*, comports_fn: Optional[Callable[[], Any]] = None) -> list[dict[str, str]]:
+def find_pico_usb_ports(
+    *, comports_fn: Optional[Callable[[], Any]] = None
+) -> list[dict[str, str]]:
     """枚举 VID 为 ``0x2E8A`` 的 Pico USB CDC 串口。
+
+    枚举失败时不向上抛错而是返回空列表：pyserial 未安装（``ImportError``）、
+    枚举函数自身抛出的 ``OSError``/``RuntimeError``，以及返回值不可迭代
+    （``TypeError``）都在此折叠。上层据此展示“未检测到设备”，无需区分
+    具体失败原因。
 
     Args:
         comports_fn: 可选的串口枚举函数，默认使用 pyserial 的
@@ -142,7 +149,7 @@ def find_pico_usb_ports(*, comports_fn: Optional[Callable[[], Any]] = None) -> l
         comports_fn = _default_comports
     try:
         ports = list(comports_fn())
-    except (OSError, TypeError):
+    except (ImportError, OSError, RuntimeError, TypeError):
         return []
 
     found: list[dict[str, str]] = []
@@ -201,8 +208,9 @@ def _default_broadcast_ip() -> str:
     """计算本机默认出口网卡的定向广播地址。
 
     先用一次无数据的 UDP ``connect`` 获取出口源 IP，再用 psutil 找到该 IP
-    对应的 IPv4 掩码并算出定向广播地址；任何一步失败都回退到受限广播
-    ``255.255.255.255``，保证同链路设备仍能收到探测包。
+    对应的 IPv4 掩码并算出定向广播地址；任何一步失败（含 psutil 枚举抛出
+    ``psutil.Error``）都回退到受限广播 ``255.255.255.255``，保证同链路设备
+    仍能收到探测包。
 
     Returns:
         可用的 IPv4 广播地址字符串。
@@ -235,7 +243,7 @@ def _default_broadcast_ip() -> str:
                         f"{local_ip}/{address.netmask}", strict=False
                     )
                     return str(network.broadcast_address)
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, psutil.Error):
         return _FALLBACK_BROADCAST_IP
     return _FALLBACK_BROADCAST_IP
 
@@ -379,7 +387,7 @@ class DeviceLink:
         self._status = DeviceStatus()
 
     def start_listener(self) -> None:
-        """启动后台心跳监听线程（幂等）。
+        """启动后台心跳监听线程（幂等且并发安全）。
 
         Raises:
             RuntimeError: 链路已关闭。
@@ -394,8 +402,12 @@ class DeviceLink:
                 name="device-link-rx",
                 daemon=True,
             )
+            # 必须在锁内 start：``Thread.start()`` 返回时线程已进入可运行
+            # 状态，并发调用者随后看到的一定是“已存活”，不会重复创建；
+            # 若在锁外 start，两个调用者可能都通过 is_alive() 检查后
+            # 各自启动一个接收线程。
             self._thread = thread
-        thread.start()
+            thread.start()
 
     def close(self) -> None:
         """停止监听并关闭套接字；重复调用安全。"""
@@ -442,9 +454,15 @@ class DeviceLink:
     def probe(self, timeout_s: float = 2.0) -> bool:
         """广播 ``probe`` 并等待一次“本次探测之后”到达的 HBEAT。
 
-        如果后台监听线程正在运行，则与接收线程配合等待心跳序号增长；
-        尚未启动监听时，直接在当前套接字上读取，直到收到 HBEAT 或超时。
-        无论哪种路径，探测前缓存的心跳都不算成功。
+        两种等待模式：
+
+        * **监听模式**（后台线程已运行）：与接收线程配合，只有心跳序号
+          大于探测前快照、且接收时刻不早于探测发出时刻才算成功；
+        * **直读模式**（未启动监听）：没有后台线程竞争套接字，直接在当前
+          套接字上读取探测后到达（含已排队）的 UDP 应答，第一条合法
+          HBEAT 即视为本次探测成功。
+
+        无论哪种模式，探测前缓存的状态都不算成功。
 
         Args:
             timeout_s: 等待秒数，必须为有限正数。
@@ -475,7 +493,7 @@ class DeviceLink:
         thread = self._thread
         if thread is not None and thread.is_alive():
             return self._wait_for_fresh_hbeat(seq_before, probe_sent_at, timeout)
-        return self._read_fresh_hbeat_directly(seq_before, probe_sent_at, timeout)
+        return self._read_fresh_hbeat_directly(probe_sent_at, timeout)
 
     def send_theme(self, theme_id: int) -> None:
         """向设备下发主题切换命令。
@@ -727,11 +745,24 @@ class DeviceLink:
 
     def _read_fresh_hbeat_directly(
         self,
-        seq_before: int,
         probe_sent_at: float,
         timeout_s: float,
     ) -> bool:
-        """未启动监听线程时，直接在当前套接字上等待 HBEAT。"""
+        """直读模式：在调用方套接字上等待探测后的 HBEAT（无后台线程）。
+
+        该模式不维护心跳序号快照——没有后台接收线程消费数据报，套接字
+        上探测后读到的第一条合法 HBEAT 即视为本次探测的应答（其中可能
+        包含发送探测前已排队的数据报）。监听模式则由
+        :meth:`_wait_for_fresh_hbeat` 严格校验“序号增长且接收时刻不早于
+        探测时刻”。
+
+        Args:
+            probe_sent_at: 探测包发出时刻（单调时钟，秒）。
+            timeout_s: 等待秒数。
+
+        Returns:
+            在截止时间前读到合法 HBEAT 返回 ``True``，否则返回 ``False``。
+        """
         sock = self._sock
         try:
             original_timeout = sock.gettimeout()
@@ -848,7 +879,14 @@ class DeviceLink:
         return True
 
     def _rx_loop(self) -> None:
-        """后台接收循环：周期发 probe，并持续吸收设备心跳。"""
+        """后台接收循环：周期发 probe，并持续吸收设备心跳。
+
+        保活发送遇到瞬时 ``OSError``（例如切换网卡或休眠唤醒期间出现
+        ``ENETUNREACH``）时，只跳过本次发送、把下一次保活推迟一个间隔后
+        继续循环，绝不让接收线程退出；只有链路关闭（``RuntimeError`` 或
+        ``_stop`` 已置位）才结束线程。这样接口切换等短时异常恢复后，
+        保活与收包都能自动续上。
+        """
         next_keepalive = self._clock()
         while not self._stop.is_set():
             now = self._clock()
@@ -858,10 +896,16 @@ class DeviceLink:
                         {"c": "probe"},
                         target_ip=self._broadcast_ip(),
                     )
-                except (OSError, RuntimeError):
+                except RuntimeError:
+                    # _send_payload 只在 _closed 为真时抛 RuntimeError。
+                    break
+                except OSError:
                     if self._stop.is_set():
                         break
-                    return
+                    # 接口切换等瞬时错误：本轮跳过，间隔后重试；
+                    # continue 让后面的 recvfrom 继续吸收心跳。
+                    next_keepalive = now + self._keepalive_interval_s
+                    continue
                 next_keepalive = now + self._keepalive_interval_s
             try:
                 data, address = self._sock.recvfrom(_MAX_DATAGRAM_BYTES)

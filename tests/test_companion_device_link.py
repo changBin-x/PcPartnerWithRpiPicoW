@@ -20,7 +20,7 @@ import subprocess
 import threading
 import time
 import unittest
-from dataclasses import dataclass
+from dataclasses import FrozenInstanceError, dataclass
 from pathlib import Path
 from unittest import mock
 
@@ -77,6 +77,7 @@ class FakeSocket:
         self.respond_to_probe = respond_to_probe
         self.probe_reply = probe_reply
         self.fail_send = False
+        self.send_attempts = 0
         self._queue = queue.Queue()
         self._timeout = 0.5
         self._lock = threading.Lock()
@@ -104,6 +105,8 @@ class FakeSocket:
 
     def sendto(self, data, address):
         """记录发送内容；按需把 probe 自动转成一条 HBEAT 应答。"""
+        with self._lock:
+            self.send_attempts += 1
         if self.fail_send:
             raise OSError("send failed")
         with self._lock:
@@ -167,6 +170,14 @@ class BindFailingRawSocket(RawSocket):
     def bind(self, address):
         """抛出 OSError，模拟端口被占用或权限不足。"""
         raise OSError("bind failed")
+
+
+class SetsockoptFailingRawSocket(RawSocket):
+    """设置套接字选项必然失败的裸套接字。"""
+
+    def setsockopt(self, level, option, value):
+        """抛出 OSError，模拟 SO_BROADCAST 设置失败。"""
+        raise OSError("setsockopt failed")
 
 
 class FakePort:
@@ -234,9 +245,12 @@ class FakeNetsh:
             for item in args:
                 if item.startswith("filename="):
                     self.profile_path = item.split("=", 1)[1]
-                    self.profile_xml = Path(self.profile_path).read_text(
-                        encoding="utf-8"
-                    )
+                    # newline="" 关闭换行翻译：文件里若混入 CRLF 会原样
+                    # 保留，保证“XML 只含 LF”的断言在 Windows 上真实有效。
+                    with open(
+                        self.profile_path, encoding="utf-8", newline=""
+                    ) as handle:
+                        self.profile_xml = handle.read()
                     break
         reply = self.replies.pop(0) if self.replies else NetshReply()
         return subprocess.CompletedProcess(
@@ -280,6 +294,17 @@ class EphemeralSocketTests(unittest.TestCase):
                 device_link._default_ephemeral_socket()
 
         self.assertTrue(raw.closed)
+        self.assertEqual(raw.timeouts, [])
+
+    def test_default_socket_closes_when_setsockopt_fails(self):
+        """SO_BROADCAST 设置失败时必须关闭套接字，且不进入 bind。"""
+        raw = SetsockoptFailingRawSocket()
+        with mock.patch.object(device_link.socket, "socket", return_value=raw):
+            with self.assertRaises(OSError):
+                device_link._default_ephemeral_socket()
+
+        self.assertTrue(raw.closed)
+        self.assertEqual(raw.bound, [])
         self.assertEqual(raw.timeouts, [])
 
 
@@ -353,6 +378,12 @@ class DeviceLinkTests(unittest.TestCase):
         self.assertEqual(status.ip, "")
         self.assertEqual(status.last_seen_at, 0.0)
 
+    def test_device_status_is_frozen(self):
+        """DeviceStatus 不可变：写字段必须抛 FrozenInstanceError。"""
+        status = DeviceStatus(online=True, theme_id=3)
+        with self.assertRaises(FrozenInstanceError):
+            status.theme_id = 4
+
     def test_probe_ignores_stale_cached_online_and_waits_for_fresh_hbeat(self):
         """缓存在线不得冒充探测成功；只有探测后到达的新心跳才算数。"""
         self.link.start_listener()
@@ -400,6 +431,44 @@ class DeviceLinkTests(unittest.TestCase):
         self.assertEqual(json.loads(probes[0][0]), {"c": "probe"})
         self.assertEqual(probes[0][1], ("192.168.1.255", DEVICE_UDP_PORT))
         self.assertGreaterEqual(probes[1][2] - probes[0][2], 0.04)
+
+    def test_rx_loop_survives_transient_keepalive_send_error(self):
+        """首次 probe 发送抛 OSError 不得终止线程，后续保活与收包照常。"""
+        sock = FakeSocket()
+        sock.fail_send = True
+        link = DeviceLink(
+            socket_factory=lambda: sock,
+            broadcast_ip_fn=lambda: "192.168.1.255",
+            keepalive_interval_s=0.05,
+        )
+        self.addCleanup(link.close)
+        link.start_listener()
+        thread = link._thread
+        self.assertIsNotNone(thread)
+
+        # 至少发生一次失败的发送尝试，且接收线程仍然存活。
+        self.assertTrue(self._wait_until(lambda: sock.send_attempts >= 1))
+        self.assertTrue(thread.is_alive())
+        self.assertEqual(sock.sent, [])
+
+        # 故障恢复后，保活必须继续按周期发出（至少两次）。
+        sock.fail_send = False
+        self.assertTrue(
+            self._wait_until(
+                lambda: sum(
+                    1
+                    for data, _addr in sock.sent
+                    if json.loads(data.decode("utf-8")).get("c") == "probe"
+                )
+                >= 2
+            )
+        )
+        self.assertTrue(thread.is_alive())
+
+        # 接收路径仍在运行：后续 HBEAT 能被正常吸收。
+        sock.queue_datagram(_hbeat(fw="1.7.0"))
+        self.assertTrue(self._wait_until(lambda: link.status().online))
+        self.assertEqual(link.status().fw, "1.7.0")
 
     def test_usb_cdc_scanner_and_prv_framing(self):
         """VID 2E8A 过滤、@PRV 行解析与串口指令噪声跳过。"""
@@ -460,6 +529,15 @@ class DeviceLinkTests(unittest.TestCase):
         self.assertEqual(timed_out.get("prv"), "error")
         self.assertIs(timed_out.get("ok"), False)
         self.assertTrue(timeout_serial.closed)
+
+    def test_find_pico_usb_ports_returns_empty_when_pyserial_missing(self):
+        """pyserial 未安装时按文档返回空列表，不向上抛 ImportError。"""
+        with mock.patch.object(
+            device_link,
+            "_default_comports",
+            side_effect=ImportError("pyserial missing"),
+        ):
+            self.assertEqual(find_pico_usb_ports(), [])
 
     def test_malformed_hbeat_and_out_of_range_fields_are_ignored(self):
         """坏 JSON、错误 hb 与越界字段不得崩溃，也不得污染状态。"""
@@ -616,6 +694,26 @@ class SoftapWifiHelperTests(unittest.TestCase):
         failing = FakeNetsh([NetshReply(1, "", "netsh error")])
         self.assertEqual(
             SoftapWifiHelper(netsh_fn=failing).has_wifi_adapter(), (False, "")
+        )
+
+    def test_no_wifi_adapter_detected_from_chinese_output(self):
+        """中文“没有无线接口”输出必须被 connect_softap 识别为无网卡。"""
+        netsh = FakeNetsh(
+            [
+                NetshReply(0, "没有无线接口。\n"),
+                NetshReply(0, "没有无线接口。\n"),
+            ]
+        )
+        helper = SoftapWifiHelper(netsh_fn=netsh)
+
+        self.assertEqual(helper.has_wifi_adapter(), (False, ""))
+        result = helper.connect_softap("桌面伴侣-ABCD")
+
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["manual_required"])
+        self.assertEqual(result["previous_ssid"], "")
+        self.assertFalse(
+            any(call[:3] == ["wlan", "add", "profile"] for call in netsh.calls)
         )
 
     def test_connect_softap_escapes_xml_and_cleans_temp_file(self):
