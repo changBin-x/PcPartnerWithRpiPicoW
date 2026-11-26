@@ -10,23 +10,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/** @brief Wi-Fi 凭据扇区在 Flash 内的偏移（Sector 510，位于主题扇区前）。 */
-#define kWifiCredFlashOffset 0x1FE000u
-
-/** @brief 单页持久化记录字节数（与 RP2040 FLASH_PAGE_SIZE 一致）。 */
-#define kWifiCredPageSize 256u
-
-/** @brief IEEE 802.11 SSID 最大字节数（不含结尾 NUL）。 */
-#define kWifiCredSsidMax 32u
-
-/** @brief WPA2-PSK 密码最大字节数（不含结尾 NUL；0 表示开放网络）。 */
-#define kWifiCredPskMax 63u
-
-/** @brief 魔数：小端落盘为 "WFIC"。 */
-#define kWifiCredMagic 0x43494657u
-
-/** @brief 持久化布局版本号；改动字段布局时必须递增。 */
-#define kWifiCredVersion 1u
+/** @brief Sector 510 Wi-Fi 凭据持久化布局与范围常量。 */
+enum {
+  kWifiCredFlashOffset = 0x1FE000u, /**< Sector 510 偏移（位于主题扇区前） */
+  kWifiCredPageSize = 256u, /**< 单页字节数（与 FLASH_PAGE_SIZE 一致） */
+  kWifiCredSsidMax = 32u, /**< SSID 最大字节数（不含结尾 NUL） */
+  kWifiCredPskMax = 63u,  /**< PSK 最大字节数（0 表示开放网络） */
+  kWifiCredMagic = 0x43494657u, /**< 魔数：小端落盘为 "WFIC" */
+  kWifiCredVersion = 1u,        /**< 布局版本号 */
+};
 
 /** @brief 内存态 Wi-Fi 凭据（NUL 结尾字符串）。 */
 typedef struct {
@@ -36,15 +28,14 @@ typedef struct {
 
 /** @brief Flash 持久化写入/擦除结果码，每个错误码对应单一失败来源。 */
 typedef enum {
-  kWifiCredStorageOk = 0,        /**< 操作成功且回读校验一致 */
-  kWifiCredStorageErrInvalidArg, /**< 入参非法（NULL/空 SSID/超长） */
-  kWifiCredStorageErrRenderBusy, /**< 等待渲染窗口空闲超时 */
-  kWifiCredStorageErrNoHeap, /**< 空闲堆低于安全阈值，未进入握手 */
-  kWifiCredStorageErrEnterTimeout, /**< enter 握手超时：回调未执行 */
-  kWifiCredStorageErrExitTimeout, /**< exit 握手超时：回调已执行但未通过回读 */
-  kWifiCredStorageErrNoResources, /**< 避难执行资源不足，未动 Flash */
-  kWifiCredStorageErrVerify,      /**< 回读与预期不一致 */
-  kWifiCredStorageErrUnsupported, /**< 宿主机桩构建不支持物理 Flash 写擦 */
+  kWifiCredOk = 0,        /**< 操作成功且回读校验一致 */
+  kWifiCredErrInvalidArg, /**< 入参非法（NULL/空 SSID/超长） */
+  kWifiCredErrNoHeap,     /**< 空闲堆低于安全阈值，未进入握手 */
+  kWifiCredErrWindowBusy, /**< 等待渲染窗口空闲超时 */
+  kWifiCredErrEnterTimeout, /**< enter 握手超时：回调未执行 */
+  kWifiCredErrExitTimeout, /**< exit 握手超时：回调已执行但未通过回读 */
+  kWifiCredErrNoResources, /**< 避难执行资源不足，未动 Flash */
+  kWifiCredErrVerify, /**< 回读与预期不一致（宿主机桩亦返回此码） */
 } WifiCredStorageResult;
 
 /**
@@ -86,7 +77,7 @@ bool wifi_cred_store_load(WifiCred* out_cred);
  *
  * 设备端先校验入参与剩余堆、等待刷屏空闲窗口（最长 200 ms），再经
  * flash_safe_execute() 擦除并烧录页，最后回读比对；宿主机桩返回
- * kWifiCredStorageErrUnsupported。
+ * kWifiCredErrVerify。
  *
  * @param cred 待持久化凭据。
  * @return WifiCredStorageResult 结果码。
@@ -96,7 +87,7 @@ WifiCredStorageResult wifi_cred_store_save(const WifiCred* cred);
 /**
  * @brief 擦除 Sector 510 已保存的 Wi-Fi 凭据并回读确认空白。
  *
- * 宿主机桩返回 kWifiCredStorageErrUnsupported。
+ * 宿主机桩返回 kWifiCredErrVerify。
  *
  * @return WifiCredStorageResult 结果码。
  */

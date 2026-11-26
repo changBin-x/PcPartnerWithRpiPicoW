@@ -268,8 +268,10 @@ static void test_host_stubs(void) {
   assert(!wifi_cred_store_load(&out));
   assert(memcmp(&out, &sentinel, sizeof(out)) == 0);
 
-  assert(wifi_cred_store_save(&cred) != kWifiCredStorageOk);
-  assert(wifi_cred_store_erase() != kWifiCredStorageOk);
+  assert(wifi_cred_store_save(&cred) == kWifiCredErrVerify);
+  assert(wifi_cred_store_erase() == kWifiCredErrVerify);
+  assert(wifi_cred_store_save(&cred) != kWifiCredOk);
+  assert(wifi_cred_store_erase() != kWifiCredOk);
 }
 
 int main(void) {

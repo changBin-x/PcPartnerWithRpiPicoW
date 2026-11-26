@@ -300,16 +300,16 @@ bool wifi_cred_store_load(WifiCred* out_cred) {
 
 WifiCredStorageResult wifi_cred_store_save(const WifiCred* cred) {
   if (!wifi_cred_validate(cred, NULL, NULL)) {
-    return kWifiCredStorageErrInvalidArg;
+    return kWifiCredErrInvalidArg;
   }
   if (xPortGetFreeHeapSize() < kWifiCredMinFreeHeapBytes) {
-    return kWifiCredStorageErrNoHeap;
+    return kWifiCredErrNoHeap;
   }
   if (!wait_render_idle()) {
-    return kWifiCredStorageErrRenderBusy;
+    return kWifiCredErrWindowBusy;
   }
   if (!wifi_cred_pack(cred, s_flash_page, sizeof(s_flash_page))) {
-    return kWifiCredStorageErrInvalidArg;
+    return kWifiCredErrInvalidArg;
   }
 
   s_callback_ran = false;
@@ -319,20 +319,19 @@ WifiCredStorageResult wifi_cred_store_save(const WifiCred* cred) {
 
   WifiCredStorageResult result;
   if (rc == PICO_OK) {
-    result = wifi_cred_read_back_matches(cred) ? kWifiCredStorageOk
-                                               : kWifiCredStorageErrVerify;
+    result =
+        wifi_cred_read_back_matches(cred) ? kWifiCredOk : kWifiCredErrVerify;
   } else if (rc == PICO_ERROR_TIMEOUT) {
     if (!s_callback_ran) {
-      result = kWifiCredStorageErrEnterTimeout;
+      result = kWifiCredErrEnterTimeout;
     } else {
-      result = wifi_cred_read_back_matches(cred)
-                   ? kWifiCredStorageOk
-                   : kWifiCredStorageErrExitTimeout;
+      result = wifi_cred_read_back_matches(cred) ? kWifiCredOk
+                                                 : kWifiCredErrExitTimeout;
     }
   } else if (rc == PICO_ERROR_INSUFFICIENT_RESOURCES) {
-    result = kWifiCredStorageErrNoResources;
+    result = kWifiCredErrNoResources;
   } else {
-    result = kWifiCredStorageErrVerify;
+    result = kWifiCredErrVerify;
   }
   printf("wifi_cred: save rc=%d\n", (int)result);
   return result;
@@ -340,10 +339,10 @@ WifiCredStorageResult wifi_cred_store_save(const WifiCred* cred) {
 
 WifiCredStorageResult wifi_cred_store_erase(void) {
   if (xPortGetFreeHeapSize() < kWifiCredMinFreeHeapBytes) {
-    return kWifiCredStorageErrNoHeap;
+    return kWifiCredErrNoHeap;
   }
   if (!wait_render_idle()) {
-    return kWifiCredStorageErrRenderBusy;
+    return kWifiCredErrWindowBusy;
   }
 
   s_callback_ran = false;
@@ -352,19 +351,18 @@ WifiCredStorageResult wifi_cred_store_erase(void) {
 
   WifiCredStorageResult result;
   if (rc == PICO_OK) {
-    result = wifi_cred_page_is_erased() ? kWifiCredStorageOk
-                                        : kWifiCredStorageErrVerify;
+    result = wifi_cred_page_is_erased() ? kWifiCredOk : kWifiCredErrVerify;
   } else if (rc == PICO_ERROR_TIMEOUT) {
     if (!s_callback_ran) {
-      result = kWifiCredStorageErrEnterTimeout;
+      result = kWifiCredErrEnterTimeout;
     } else {
-      result = wifi_cred_page_is_erased() ? kWifiCredStorageOk
-                                          : kWifiCredStorageErrExitTimeout;
+      result =
+          wifi_cred_page_is_erased() ? kWifiCredOk : kWifiCredErrExitTimeout;
     }
   } else if (rc == PICO_ERROR_INSUFFICIENT_RESOURCES) {
-    result = kWifiCredStorageErrNoResources;
+    result = kWifiCredErrNoResources;
   } else {
-    result = kWifiCredStorageErrVerify;
+    result = kWifiCredErrVerify;
   }
   printf("wifi_cred: erase rc=%d\n", (int)result);
   return result;
@@ -379,11 +377,9 @@ bool wifi_cred_store_load(WifiCred* out_cred) {
 
 WifiCredStorageResult wifi_cred_store_save(const WifiCred* cred) {
   (void)cred;
-  return kWifiCredStorageErrUnsupported;
+  return kWifiCredErrVerify;
 }
 
-WifiCredStorageResult wifi_cred_store_erase(void) {
-  return kWifiCredStorageErrUnsupported;
-}
+WifiCredStorageResult wifi_cred_store_erase(void) { return kWifiCredErrVerify; }
 
 #endif /* PICO_ON_DEVICE */
