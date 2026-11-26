@@ -17,7 +17,7 @@ from typing import Callable
 
 import psutil
 
-from pc_metrics.protocol import LABEL_MAX_BYTES, sanitize_label
+from pc_metrics.protocol import sanitize_label
 
 DEFAULT_CPU_LABEL = "CPU"
 DEFAULT_GPU_LABEL = "GPU"

@@ -96,6 +96,8 @@ Pico W 的无线模块仅支持 2.4 GHz 频段；路由器需开启 2.4 GHz，�
 
 ### 1. 安装并启动主机指标服务
 
+如果需要在 **Windows 10/11（64 位）** 上使用带托盘图标、主题切换、离线城市选城与 USB/SoftAP 一键配网的图形化桌面伴侣（`companion/`），请优先阅读下文「Windows 桌面伴侣应用」一节；以下为纯命令行采集服务（Windows 与 Linux/Orin 通用）：
+
 ```bash
 python -m pip install -r requirements-host.txt
 ```
@@ -183,6 +185,32 @@ cd pico_freertos_firmware
 ### 4. 上电自检
 
 设备上电后自动运行 C 固件：连接 Wi‑Fi → NTP 校时 → 显示时钟模式并请求天气；收到电脑指标后切换到仪表盘。正常使用时不需要打开串口工具。
+
+## Windows 桌面伴侣应用（`companion/`）
+
+除命令行脚本外，仓库在 `companion/` 提供了面向 Windows 10/11（2004 及以上 64 位）的双进程桌面伴侣应用：
+
+- **双进程分离架构**：后台守护进程（`python -m companion.app`，支持 `--no-ui` 纯托盘模式）常驻系统托盘，负责指标采集与广播、临时端口 UDP 探测/控制（不占用设备端 `8765`）、Open-Meteo 免 Key 天气推送与随机 Bearer Token 回环 IPC；主窗口（`--ui`）仅在打开时按需拉起 `pywebview` + Edge WebView2，关闭窗口即销毁界面进程，守护进程继续后台推送。
+- **双通道零重烧配网**：首启向导支持 **USB CDC 串口（VID `0x2E8A`）**、**SoftAP 热点（`192.168.4.1:8765` + OTP 校验）** 与 **局域网在线控制** 三条配网/管理路径；修改 Wi‑Fi 凭据后会写入 RP2040 独立扇区（Sector 510），无需重新编译烧录固件，断电重启依然生效。
+- **主题与离线天气选城**：支持 `0..4` 共 5 套屏幕主题（瑞士大字阶 / 复古终端 / 便当网格 / 工业示波 / 战术机甲）实时切换；内置 353 城市离线库与字库覆盖校对，通过主机侧 Open-Meteo 推送中文天气到设备。
+- **安装依赖与直接运行**：
+
+```powershell
+python -m pip install -r requirements-host.txt
+python -m companion.app          # 启动托盘守护并自动打开设置窗口
+python -m companion.app --no-ui  # 仅启动托盘后台（不自动弹窗）
+```
+
+- **打包 PyInstaller 目录程序与 Inno Setup 安装包**（可选）：
+
+```powershell
+python -m pip install -r requirements-build.txt
+pwsh -NoProfile -File companion\build_installer.ps1
+```
+
+脚本会生成图标并在 `dist\PcPartnerDesk\` 输出目录模式程序；若本机已安装 Inno Setup 6 及简体中文语言包 `Languages\ChineseSimplified.isl`，还会继续编出 `dist\installer\PcPartnerDesk-1.0.0-setup.exe`（仅当前用户安装、检测 WebView2 运行时、支持取消/卸载清理开机自启动项）。
+
+- **当前验证与延后项说明**：桌面伴侣全部模块与前端静态契约已通过宿主 Python 单元测试与 JS/HTML 校验，C 固件新增控制/配网/多字阶模块已通过 WSL 宿主测试（21 项）；**ARM `.uf2` 交叉编译、Inno Setup 安装包实包生成、24 小时桌面伴侣连续稳定性压测，以及真实 Pico W + ST7735S 实机端到端验收**仍需在具备 `arm-none-eabi-gcc`、Inno Setup 6 与实体硬件的环境中完成。
 
 ## 使用说明
 
@@ -286,20 +314,35 @@ pc_partner/
 │  ├─ protocol.py           # v2 JSON 指标包编解码与校验
 │  ├─ labels.py             # CPU/GPU/RAM 身份标签探测与环境变量覆盖
 │  └─ host.py               # 主程序入口（python -m pc_metrics.host）
+├─ companion/               # Windows 桌面伴侣（双进程守护 + WebUI + 打包脚本）
+│  ├─ app.py                # 守护进程、IPC 路由、pywebview 桥接入口
+│  ├─ tray.py               # 系统托盘控制与在线状态图标
+│  ├─ ipc.py                # 仅绑定 127.0.0.1 的随机 Bearer Token HTTP IPC
+│  ├─ device_link.py        # 临时端口 UDP 心跳/控制、USB CDC 与 SoftAP 编排
+│  ├─ metrics_runner.py     # 可中断、自动选网（过滤虚拟/TUN 网卡）的主机广播线程
+│  ├─ weather.py            # Open-Meteo 免 Key 天气抓取与固件推送
+│  ├─ city_db.py            # 离线城市查询与字库覆盖回退
+│  ├─ settings.py           # 设置持久化与当前用户开机自启动
+│  ├─ build_installer.ps1   # PyInstaller + Inno Setup 6 构建脚本
+│  ├─ data/                 # 离线城市表（cities.json）与字库字符集清单
+│  └─ webui/                # 正式暗色控制台前端（index.html / styles.css / app.js）
+├─ installer/               # Windows Inno Setup 6 简体中文安装脚本（pc_partner.iss）
 ├─ pico/                    # 本地密钥配置（不纳入版本库）
 │  ├─ README.md             # 密钥文件创建说明
 │  ├─ wifi_secrets.py       # 本地忽略
 │  └─ weather_secrets.py    # 本地忽略
 ├─ pico_freertos_firmware/  # Pico W C + FreeRTOS 固件（当前主路径）
 │  ├─ assets/               # 字模、农历表与两张根证书
-│  ├─ src/                  # 驱动、界面与网络服务
-│  └─ tests/                # 13 个宿主测试
+│  ├─ src/                  # 驱动、界面、配网与网络服务
+│  └─ tests/                # 21 个宿主测试（ctest）
 ├─ tools/
 │  ├─ start_metrics.ps1     # Windows 启动主机指标服务
 │  ├─ start_metrics.sh      # Linux / Orin 启动主机指标服务
-│  ├─ build_font.py         # 生成中文字库（C 资产）
+│  ├─ build_font.py         # 生成基础中文字库（C 资产）
+│  ├─ build_font_multi.py   # 生成多字阶字库（font_cn.bin）与字符集清单
+│  ├─ gen_city_db.py        # 生成离线城市库（companion/data/cities.json）
 │  └─ build_lunar_table.py  # 生成农历本地表
-├─ tests/                   # Python unittest（主机侧）
+├─ tests/                   # Python unittest（主机侧与桌面伴侣）
 ├─ images/                  # README 界面预览图
 ├─ docs/                    # 本地设计/交接资料（不纳入版本库）
 ├─ .gitignore               # 忽略本地配置与内部资料
@@ -347,11 +390,11 @@ pc_partner/
 ```powershell
 python -m pip install -r requirements-host.txt
 python -m unittest discover -s tests -v
-python -m pyflakes pc_metrics tools tests
-python -m compileall -q pc_metrics tests tools
+python -m pyflakes pc_metrics companion tools tests
+python -m compileall -q pc_metrics companion tools tests
 ```
 
-- 当前主机侧测试覆盖协议编解码、采集与广播地址、主机循环容错与重建，以及 `tools/start_metrics.ps1` / `tools/start_metrics.sh` 的静态契约；C 固件的宿主测试用 `ctest` 单独运行，命令见 [`pico_freertos_firmware/README.md`](pico_freertos_firmware/README.md)。
+- 当前主机侧与桌面伴侣测试覆盖协议编解码、采集与广播地址、主机循环容错与重建、设置与自启动、城市库与天气推送、设备链路/IPC/托盘/WebUI 静态契约，以及 `tools/start_metrics.ps1` / `tools/start_metrics.sh`；C 固件宿主测试（21 项）通过 `ctest` 运行，命令见 [`pico_freertos_firmware/README.md`](pico_freertos_firmware/README.md)。
 - 验证环境：Linux + Python 3.12.3（含 Jetson Orin NX）；`python -m unittest discover -s tests`；`python -m pyflakes pc_metrics tools tests` 与 `python -m compileall -q pc_metrics tests tools`。Windows 路径未实跑。
 - 主机侧用 mock/注入覆盖，不依赖真实网卡或串口；`tests/test_start_metrics.py` 与 `tests/test_start_metrics_sh.py` 只读脚本做静态断言。`.ps1` 改动后需在 Windows PowerShell 5.1 与 pwsh 7 各实跑一次；`.sh` 在 Orin / Ubuntu 上实跑。仓库当前未配置 CI。
 - 重新生成字库（需 CJK TTF/OTF 与 ASCII 字体）：
