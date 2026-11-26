@@ -20,6 +20,7 @@ add_library(cjson_lib STATIC ${CMAKE_CURRENT_SOURCE_DIR}/cjson/cJSON.c)
 target_include_directories(cjson_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/cjson)
 # Third-party code: do not fail the build on its warnings.
 target_compile_options(cjson_lib PRIVATE -w)
+target_compile_definitions(cjson_lib PRIVATE CJSON_NESTING_LIMIT=16)
 
 # --------------------------------------------------- task 1: system state
 add_executable(test_system_state

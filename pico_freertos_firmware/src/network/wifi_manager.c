@@ -66,6 +66,8 @@ static volatile bool s_has_active_cred = false;
 static WifiCred s_pending_cred;
 static bool s_pending_persist = false;
 static volatile bool s_has_pending_connect = false;
+/* 每次恢复出厂设置自增，用来识别跨越 15 秒试连窗口的过期结果。 */
+static uint32_t s_reset_gen = 0u;
 static volatile bool s_provision_requested = false;
 static volatile bool s_lockout_exit_requested = false;
 #endif
@@ -199,11 +201,22 @@ static void wifi_manager_run_provision_loop(void) {
   s_connected = false;
   system_state_set_wifi_status(false);
 
+  /* 关掉残留的 STA 关联，避免旧连接与 SoftAP 抢信道或留下旧路由。 */
+  cyw43_arch_disable_sta_mode();
+
   if (softap_portal_start()) {
     s_ap_active = true;
     s_network_ready = true;
   } else {
-    printf("SoftAP 配网热点启动失败。\n");
+    /* 不进入无限等待，交给主循环 1 秒后重新开热点。 */
+    printf("SoftAP 配网热点启动失败，1 秒后重试。\n");
+    FIRMWARE_CHECK_IN(kSupervisorSlotWifi);
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    FIRMWARE_CHECK_IN(kSupervisorSlotWifi);
+    taskENTER_CRITICAL();
+    s_provision_requested = true;
+    taskEXIT_CRITICAL();
+    return;
   }
 
   for (;;) {
@@ -249,18 +262,21 @@ static void wifi_manager_run_provision_loop(void) {
 static void wifi_manager_handle_pending_connect(int* attempt) {
   WifiCred trial;
   bool persist = false;
+  uint32_t start_gen = 0u;
   memset(&trial, 0, sizeof(trial));
 
   taskENTER_CRITICAL();
   trial = s_pending_cred;
   persist = s_pending_persist;
+  start_gen = s_reset_gen;
   secure_memzero(&s_pending_cred, sizeof(s_pending_cred));
   s_pending_persist = false;
   s_has_pending_connect = false;
   taskEXIT_CRITICAL();
 
+  /* 只关无线、不关配网页：15 秒试连期间屏幕保持「正在尝试连接 Wi-Fi...」。 */
   if (s_ap_active) {
-    softap_portal_stop();
+    softap_portal_stop_radio_only();
     s_ap_active = false;
   }
 
@@ -268,6 +284,23 @@ static void wifi_manager_handle_pending_connect(int* attempt) {
   printf("Wi-Fi 正在试连 SSID：%s\n", trial.ssid);
   const int result = cyw43_arch_wifi_connect_timeout_ms(
       trial.ssid, trial.psk, auth_for_psk(trial.psk), kWifiConnectTimeoutMs);
+  FIRMWARE_CHECK_IN(kSupervisorSlotWifi);
+
+  taskENTER_CRITICAL();
+  const bool gen_ok = (s_reset_gen == start_gen);
+  if (!gen_ok) {
+    /* 试连期间收到恢复出厂设置：丢弃本次结果并退回配网。 */
+    s_has_active_cred = false;
+    s_provision_requested = true;
+  }
+  taskEXIT_CRITICAL();
+  if (!gen_ok) {
+    secure_memzero(&trial, sizeof(trial));
+    s_connected = false;
+    system_state_set_wifi_status(false);
+    return;
+  }
+
   if (result == 0) {
     taskENTER_CRITICAL();
     s_active_cred = trial;
@@ -284,6 +317,8 @@ static void wifi_manager_handle_pending_connect(int* attempt) {
     secure_memzero(&trial, sizeof(trial));
     s_connected = true;
     system_state_set_wifi_status(true);
+    /* 无论此前是否锁定，试连成功都必须离开配网页。 */
+    system_state_exit_provision();
     *attempt = 0;
     wifi_manager_wait_while_connected();
     return;
@@ -293,10 +328,15 @@ static void wifi_manager_handle_pending_connect(int* attempt) {
   s_connected = false;
   system_state_set_wifi_status(false);
   printf("Wi-Fi 试连失败（错误码 %d），回滚既有凭据。\n", result);
-  if (!s_has_active_cred) {
-    taskENTER_CRITICAL();
+  taskENTER_CRITICAL();
+  const bool rollback = s_has_active_cred;
+  if (!rollback) {
     s_provision_requested = true;
-    taskEXIT_CRITICAL();
+  }
+  taskEXIT_CRITICAL();
+  if (rollback) {
+    /* 回滚到旧凭据也要离开配网页，否则锁定态会一直卡在配网屏。 */
+    system_state_exit_provision();
   }
 }
 
@@ -426,6 +466,10 @@ bool wifi_manager_factory_reset(void) {
   taskENTER_CRITICAL();
   secure_memzero(&s_active_cred, sizeof(s_active_cred));
   s_has_active_cred = false;
+  secure_memzero(&s_pending_cred, sizeof(s_pending_cred));
+  s_pending_persist = false;
+  s_has_pending_connect = false;
+  ++s_reset_gen;
   s_provision_requested = true;
   s_lockout_exit_requested = false;
   taskEXIT_CRITICAL();
