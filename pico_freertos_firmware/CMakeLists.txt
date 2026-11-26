@@ -152,8 +152,9 @@ target_include_directories(pico_status_screen PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/include
     ${CMAKE_CURRENT_LIST_DIR}/src)
 
-# 链接期守卫：镜像末尾不得越过主题配置扇区（0x101FF000）。自定义的
-# section_extra_post_end.incl 会被 SDK 在主链接脚本的对应钩子处 include。
+# 链接期守卫：镜像末尾不得越过持久化配置扇区（0x101FE000，Sector 510
+# Wi-Fi 凭据 + Sector 511 主题）。自定义的 section_extra_post_end.incl
+# 会被 SDK 在主链接脚本的对应钩子处 include。
 pico_add_linker_script_override_path(pico_status_screen
     ${CMAKE_CURRENT_LIST_DIR}/linker
     FILES section_extra_post_end.incl)

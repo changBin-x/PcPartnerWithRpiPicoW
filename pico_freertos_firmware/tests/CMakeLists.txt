@@ -204,3 +204,11 @@ target_include_directories(test_pipeline_e2e PRIVATE
 target_link_libraries(test_pipeline_e2e PRIVATE Threads::Threads cjson_lib)
 
 add_test(NAME pipeline_e2e COMMAND test_pipeline_e2e)
+
+# --------------------------------------- Sector 510 Wi-Fi 凭据持久化
+add_executable(test_wifi_cred_store
+    test_wifi_cred_store.c
+    ../src/provision/wifi_cred_store.c
+)
+
+add_test(NAME wifi_cred_store COMMAND test_wifi_cred_store)

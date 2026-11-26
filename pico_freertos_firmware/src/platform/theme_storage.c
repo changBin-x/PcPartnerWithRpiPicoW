@@ -21,6 +21,12 @@
 /** @brief 配置扇区在 Flash 内的偏移（Sector 511）。 */
 #define kThemeFlashOffset 0x1FF000u
 
+/** @brief 持久化区起始偏移（Sector 510 Wi-Fi 凭据，位于 Sector 511 之前）。 */
+#define kPersistentFlashStartOffset 0x1FE000u
+
+_Static_assert(kPersistentFlashStartOffset <= kThemeFlashOffset,
+               "持久化区起始偏移不得晚于主题扇区");
+
 /** @brief 进入握手前要求的最小空闲堆字节数。 */
 #define kThemeMinFreeHeapBytes 1536u
 
@@ -56,11 +62,12 @@ static volatile bool s_callback_ran;
 /* 由 SDK 链接脚本在 .flash_end 处提供，取的是绝对 XIP 地址。 */
 extern char __flash_binary_end;
 
-/* 镜像边界守卫：扇区前最后一个可用字节是 0x101FEFFF，故等于视为合法。 */
+/* 镜像边界守卫：持久化区始于 0x101FE000（Sector 510 凭据 + Sector 511 主题），
+ * 扇区前最后一个可用字节是 0x101FDFFF，故等于视为合法。 */
 static void theme_storage_assert_no_overlap(void) {
   const uintptr_t image_end = (uintptr_t)&__flash_binary_end;
-  if (image_end > (uintptr_t)(XIP_BASE + kThemeFlashOffset)) {
-    panic("镜像侵占配置扇区");
+  if (image_end > (uintptr_t)(XIP_BASE + kPersistentFlashStartOffset)) {
+    panic("镜像侵占持久化配置扇区");
   }
 }
 
