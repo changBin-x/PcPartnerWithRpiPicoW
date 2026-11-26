@@ -36,7 +36,7 @@ from companion import app as companion_app
 from companion import tray as companion_tray
 from companion.device_link import DeviceStatus
 from companion.ipc import IpcClient
-from companion.settings import AppSettings, CitySetting
+from companion.settings import AppSettings, CitySetting, save_settings
 
 # 合法主题编号范围，与固件和设置模块保持一致。
 VALID_THEMES = (0, 1, 2, 3, 4)
@@ -667,6 +667,21 @@ class CompanionAppTests(unittest.TestCase):
             self.assertNotEqual(companion_app.run_ui(), 0)
         fake_webview.create_window.assert_not_called()
         fake_webview.start.assert_not_called()
+
+    def test_start_applies_persisted_pause_and_stop_always_removes_ipc_state(self) -> None:
+        """重启时应同步持久化的暂停开关，且停止异常时仍清理 ipc.json。"""
+        save_settings(AppSettings(pause=True), self.settings_path)
+        daemon = self._make_daemon()
+        self.assertTrue(self.metrics.paused)
+        ipc_file = companion_app.ipc_state_path()
+        self.assertTrue(ipc_file.is_file())
+
+        with patch.object(
+            self.metrics, "stop", side_effect=RuntimeError("metrics boom")
+        ):
+            with self.assertRaises(RuntimeError):
+                daemon.stop()
+        self.assertFalse(ipc_file.exists())
 
 
 if __name__ == "__main__":

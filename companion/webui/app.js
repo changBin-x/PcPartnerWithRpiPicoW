@@ -989,15 +989,19 @@ async function setPaused(paused) {
  */
 async function saveSettings(patch, successMessage) {
   if (!hasApi()) {
+    state.settingsDirty = false;
     toast("后台服务尚未就绪", "err");
     return false;
   }
   if (!patch || typeof patch !== "object") {
+    state.settingsDirty = false;
     return false;
   }
   try {
     const result = await api().save_settings(patch);
     if (!resultOk(result)) {
+      state.settingsDirty = false;
+      renderSettingsForm();
       toast("保存失败：" + settingsError(result), "err", 4200);
       return false;
     }
@@ -1012,6 +1016,8 @@ async function saveSettings(patch, successMessage) {
     await refreshState();
     return true;
   } catch (error) {
+    state.settingsDirty = false;
+    renderSettingsForm();
     toast("保存失败，后台无响应", "err", 4200);
     return false;
   }
@@ -2356,6 +2362,13 @@ function bindWizardStepThree() {
   if (tryButton) {
     tryButton.addEventListener("click", async () => {
       const resultEl = $("wWxRes");
+      if (!hasApi()) {
+        if (resultEl) {
+          resultEl.className = "wstatus err";
+          resultEl.textContent = "后台服务尚未就绪";
+        }
+        return;
+      }
       if (resultEl) {
         resultEl.className = "wstatus";
         resultEl.textContent = "正在获取天气…";

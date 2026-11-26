@@ -499,6 +499,7 @@ class CompanionDaemon:
             return
         self._device.start_listener()
         self._metrics.start()
+        self._metrics.set_paused(self._settings.pause)
         try:
             self._wx_svc.start()
         except RuntimeError:
@@ -521,12 +522,14 @@ class CompanionDaemon:
                 return
             self._stopped = True
         self._stop_event.set()
-        self._terminate_ui_process()
-        self._ipc.stop()
-        self._wx_svc.stop()
-        self._metrics.stop()
-        self._device.close()
-        _remove_ipc_state()
+        try:
+            self._terminate_ui_process()
+            self._ipc.stop()
+            self._wx_svc.stop()
+            self._metrics.stop()
+            self._device.close()
+        finally:
+            _remove_ipc_state()
 
     def _terminate_ui_process(self) -> None:
         """结束并回收界面子进程，避免关闭守护进程后留下孤儿窗口。
