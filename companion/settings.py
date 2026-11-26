@@ -150,6 +150,9 @@ def default_settings_path() -> Path:
 
     ``APPDATA`` 缺失时（例如非标准 Windows 环境）回退到用户目录下的
     ``AppData/Roaming``，保证路径始终可构造。
+
+    Returns:
+        默认设置文件的绝对路径；不保证文件或父目录已经存在。
     """
     appdata = os.environ.get("APPDATA")
     base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
@@ -159,8 +162,9 @@ def default_settings_path() -> Path:
 def _sanitize_city(raw: object) -> CitySetting:
     """把外部城市数据净化为合法 ``CitySetting``。
 
-    任一字段非法（类型不符、空字符串、布尔值、NaN/Inf、经纬度越界）时
-    整体回退默认城市，避免“半个城市”造成前后不一致。
+    任一字段非法（类型不符、空字符串、布尔值、NaN/Inf、经纬度越界，或
+    超出 float 表示范围的巨大整数）时整体回退默认城市，避免“半个城市”
+    造成前后不一致。
 
     Args:
         raw: 从 JSON 读取的原始城市对象，预期为字典。
@@ -185,11 +189,17 @@ def _sanitize_city(raw: object) -> CitySetting:
     for value in (lat, lon):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return CitySetting()
-        if not math.isfinite(float(value)):
-            return CitySetting()
 
-    latitude = float(lat)
-    longitude = float(lon)
+    try:
+        latitude = float(lat)
+        longitude = float(lon)
+    except (TypeError, ValueError, OverflowError):
+        # JSON 中的巨大整数（如 10**400）转 float 会抛 OverflowError，
+        # 属于不可用的外部输入，按整体非法处理。
+        return CitySetting()
+
+    if not math.isfinite(latitude) or not math.isfinite(longitude):
+        return CitySetting()
     if not -90.0 <= latitude <= 90.0:
         return CitySetting()
     if not -180.0 <= longitude <= 180.0:
@@ -232,7 +242,9 @@ def _from_dict(raw: object) -> AppSettings:
     refresh_s = raw.get("refresh_s")
     if isinstance(refresh_s, bool) or not isinstance(refresh_s, (int, float)):
         refresh_s = defaults.refresh_s
-    elif float(refresh_s) not in ALLOWED_REFRESH_SECONDS:
+    elif refresh_s not in ALLOWED_REFRESH_SECONDS:
+        # 先做集合成员判断再转 float：成员判断对巨整数、NaN、Inf 都能安全
+        # 返回 False，而 float(10**400) 会抛 OverflowError。
         refresh_s = defaults.refresh_s
     else:
         refresh_s = float(refresh_s)
@@ -279,8 +291,9 @@ def _from_dict(raw: object) -> AppSettings:
 def load_settings(path: Optional[Path] = None) -> AppSettings:
     """读取设置文件；文件缺失、损坏或字段非法时回退安全默认值。
 
-    首次运行时 ``installed_at`` 为空，这里补写当前时间（秒级 ISO 8601），
-    供界面展示安装时间和后续统计使用。
+    首次运行时 ``installed_at`` 为空，这里只在内存中补写当前时间（秒级
+    ISO 8601），供界面展示安装时间；该值不会自动落盘，需由调用方随后
+    调用 :func:`save_settings` 才会写入文件。
 
     Args:
         path: 设置文件路径；``None`` 时使用 :func:`default_settings_path`。
@@ -292,11 +305,11 @@ def load_settings(path: Optional[Path] = None) -> AppSettings:
 
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        # 文件不存在、无权限、内容损坏或编码错误都按首次运行处理。
-        settings = AppSettings()
-    else:
         settings = _from_dict(raw)
+    except (OSError, ValueError, OverflowError, RecursionError):
+        # 文件不存在、无权限、内容损坏、编码错误，或恶意构造的超大整数
+        # 与深层嵌套（解析或校验时溢出/递归过深），都按首次运行处理。
+        settings = AppSettings()
 
     if not settings.installed_at:
         settings = replace(
@@ -308,8 +321,10 @@ def load_settings(path: Optional[Path] = None) -> AppSettings:
 def save_settings(settings: AppSettings, path: Optional[Path] = None) -> Path:
     """原子地保存设置并返回实际写入的路径。
 
-    先写入同目录下的唯一临时文件，``os.replace`` 再原子替换目标文件；
-    任一步骤失败都会清理临时文件并向上抛出异常，原设置文件保持不变。
+    先把完整 JSON 写入同目录下的唯一临时文件，退出 ``with`` 块时关闭
+    句柄（关闭会把缓冲数据刷入操作系统），随后 ``os.replace`` 原子替换
+    目标文件；写入或替换任一步骤失败都会清理临时文件并原样抛出异常，
+    原设置文件保持不变。
 
     Args:
         settings: 待保存的不可变设置对象。
@@ -317,6 +332,9 @@ def save_settings(settings: AppSettings, path: Optional[Path] = None) -> Path:
 
     Returns:
         实际写入的设置文件路径。
+
+    Raises:
+        OSError: 无法创建父目录、写入临时文件或替换目标文件时抛出。
     """
     target = Path(path) if path is not None else default_settings_path()
     target.parent.mkdir(parents=True, exist_ok=True)

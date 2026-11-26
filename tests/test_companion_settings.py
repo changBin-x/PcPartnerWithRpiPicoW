@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from companion import AUTOSTART_VALUE_NAME
 from companion.settings import (
@@ -143,6 +144,90 @@ class CompanionSettingsTests(unittest.TestCase):
         # 允许集合本身也做一次断言，防止未来误改协议常量。
         self.assertEqual(ALLOWED_REFRESH_SECONDS, frozenset((0.5, 1.0, 2.0)))
         self.assertEqual(ALLOWED_WX_MINUTES, frozenset((15, 30, 60)))
+
+    def test_giant_integers_fall_back_without_overflow(self):
+        """超大整数转 float 会抛 OverflowError，必须整体回退默认值而非崩溃。"""
+        giant = 10**400
+
+        self.settings_path.write_text(
+            json.dumps({"refresh_s": giant}), encoding="utf-8"
+        )
+        refresh_settings = load_settings(self.settings_path)
+        self.assertEqual(refresh_settings.refresh_s, 1.0)
+
+        city_payload = {
+            "city": {"p": "江苏省", "c": "扬州", "lat": giant, "lon": 119.0}
+        }
+        self.settings_path.write_text(
+            json.dumps(city_payload, ensure_ascii=False), encoding="utf-8"
+        )
+        city_settings = load_settings(self.settings_path)
+        self.assertEqual(city_settings.city, CitySetting())
+
+        lon_payload = {
+            "city": {"p": "江苏省", "c": "扬州", "lat": 32.39, "lon": giant}
+        }
+        self.settings_path.write_text(
+            json.dumps(lon_payload, ensure_ascii=False), encoding="utf-8"
+        )
+        self.assertEqual(load_settings(self.settings_path).city, CitySetting())
+
+    def test_deeply_nested_json_falls_back_to_defaults(self):
+        """深层嵌套 JSON 触发 RecursionError 时也必须回退默认值。"""
+        self.settings_path.write_text(
+            "[" * 10000 + "]" * 10000, encoding="utf-8"
+        )
+        settings = load_settings(self.settings_path)
+        self.assertIsInstance(settings, AppSettings)
+        self.assertEqual(settings.theme, 0)
+        self.assertEqual(settings.city, CitySetting())
+        self.assertTrue(settings.installed_at)
+
+    def test_whitelisted_values_are_accepted(self):
+        """白名单内的主题、刷新间隔与天气间隔必须原样保留。"""
+        for theme in (1, 2):
+            with self.subTest(theme=theme):
+                self.settings_path.write_text(
+                    json.dumps({"theme": theme}), encoding="utf-8"
+                )
+                self.assertEqual(load_settings(self.settings_path).theme, theme)
+
+        for refresh_s in (0.5, 2.0):
+            with self.subTest(refresh_s=refresh_s):
+                self.settings_path.write_text(
+                    json.dumps({"refresh_s": refresh_s}), encoding="utf-8"
+                )
+                settings = load_settings(self.settings_path)
+                self.assertEqual(settings.refresh_s, refresh_s)
+                self.assertIsInstance(settings.refresh_s, float)
+
+        for wx_min in (15, 60):
+            with self.subTest(wx_min=wx_min):
+                self.settings_path.write_text(
+                    json.dumps({"wx_min": wx_min}), encoding="utf-8"
+                )
+                self.assertEqual(load_settings(self.settings_path).wx_min, wx_min)
+
+        # 白名单之外的主题编号必须回退 0，避免界面拿到未定义主题。
+        for theme in (3, 4):
+            with self.subTest(out_of_range_theme=theme):
+                self.settings_path.write_text(
+                    json.dumps({"theme": theme}), encoding="utf-8"
+                )
+                self.assertEqual(load_settings(self.settings_path).theme, 0)
+
+    def test_save_settings_removes_temp_file_when_replace_fails(self):
+        """os.replace 失败时必须删除临时文件，并把 OSError 原样向上抛出。"""
+        settings = load_settings(self.settings_path)
+
+        with mock.patch(
+            "companion.settings.os.replace", side_effect=OSError("replace failed")
+        ):
+            with self.assertRaises(OSError):
+                save_settings(settings, self.settings_path)
+
+        self.assertEqual(list(self.tmp_path.glob("*.tmp")), [])
+        self.assertFalse(self.settings_path.exists())
 
     def test_autostart_registry_adapter(self):
         """自启动开关只通过注册表适配器读写，值名为固定键且 exe 路径带引号。"""
