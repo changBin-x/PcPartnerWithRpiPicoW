@@ -11,6 +11,11 @@
 
 #include "cJSON.h"
 
+/** @brief 配网 JSON 解析允许的最大对象/数组嵌套深度（防 4 KB 栈递归溢出）。 */
+enum {
+  kUsbMaxJsonDepth = 4u,
+};
+
 /** @brief 通过 volatile 逐字节清零敏感缓冲，防止死存储消除（CWE-14）。 */
 static void secure_memzero(void* ptr, size_t len) {
   volatile uint8_t* bytes = (volatile uint8_t*)ptr;
@@ -19,15 +24,17 @@ static void secure_memzero(void* ptr, size_t len) {
   }
 }
 
-/** @brief 释放 JSON 树前擦除堆上明文 PSK，避免敏感凭据残留内存。 */
+/** @brief 释放 JSON 树前擦除全部明文 "psk" 子项，避免凭据残留堆内存。 */
 static void scrub_and_delete_json(cJSON* root) {
   if (root == NULL) {
     return;
   }
   if (cJSON_IsObject(root)) {
-    cJSON* psk = cJSON_GetObjectItemCaseSensitive(root, "psk");
-    if (cJSON_IsString(psk) && psk->valuestring != NULL) {
-      secure_memzero(psk->valuestring, strlen(psk->valuestring));
+    for (cJSON* item = root->child; item != NULL; item = item->next) {
+      if (item->string != NULL && strcmp(item->string, "psk") == 0 &&
+          cJSON_IsString(item) && item->valuestring != NULL) {
+        secure_memzero(item->valuestring, strlen(item->valuestring));
+      }
     }
   }
   cJSON_Delete(root);
@@ -45,6 +52,55 @@ static bool tail_is_ws_only(const char* tail, const char* limit) {
   return true;
 }
 
+/**
+ * @brief 线性预检输入是否以 JSON 对象起始且嵌套深度不超过上限。
+ *
+ * 在调用 cJSON 递归解析前拦截非对象噪声、未闭合字符串及深层嵌套输入，
+ * 避免 4 KB FreeRTOS 任务栈发生递归溢出。
+ */
+static bool precheck_json_object_depth(const char* line, size_t len,
+                                       unsigned int max_depth) {
+  size_t i = 0u;
+  while (i < len && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' ||
+                     line[i] == '\n')) {
+    ++i;
+  }
+  if (i >= len || line[i] != '{') {
+    return false;
+  }
+
+  unsigned int depth = 0u;
+  bool in_string = false;
+  bool escaped = false;
+  for (; i < len; ++i) {
+    const char c = line[i];
+    if (in_string) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        in_string = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_string = true;
+    } else if (c == '{' || c == '[') {
+      ++depth;
+      if (depth > max_depth) {
+        return false;
+      }
+    } else if (c == '}' || c == ']') {
+      if (depth == 0u) {
+        return false;
+      }
+      --depth;
+    }
+  }
+  return !in_string && depth == 0u;
+}
+
 bool usb_config_link_process_line(const char* line, size_t len,
                                   const UsbConfigCallbacks* cb, char* out_resp,
                                   size_t resp_cap) {
@@ -56,6 +112,11 @@ bool usb_config_link_process_line(const char* line, size_t len,
 
   /* 拒绝任意位置内嵌 NUL 字节，防止 C 字符串截断绕过。 */
   if (memchr(line, '\0', len) != NULL) {
+    return false;
+  }
+
+  /* 线性预检：要求首非空字节为 '{' 且嵌套深度 <= kUsbMaxJsonDepth。 */
+  if (!precheck_json_object_depth(line, len, kUsbMaxJsonDepth)) {
     return false;
   }
 
@@ -74,26 +135,35 @@ bool usb_config_link_process_line(const char* line, size_t len,
     return false;
   }
 
-  char body[480];
+  /* 直接在 out_resp 中写入帧头 "@PRV:"，避免在 4 KB 任务栈上开辟大缓冲。 */
+  memcpy(out_resp, "@PRV:", 5u);
+  char* body = out_resp + 5u;
+  const size_t body_cap = resp_cap - 5u;
   body[0] = '\0';
+  bool body_ok = false;
   const char* cmd = prv->valuestring;
 
   if (strcmp(cmd, "info") == 0) {
     if (cb->on_info != NULL) {
-      cb->on_info(body, sizeof(body));
-      body[sizeof(body) - 1u] = '\0';
+      cb->on_info(body, body_cap);
+      body[body_cap - 1u] = '\0';
+      body_ok = (body[0] != '\0') && precheck_json_object_depth(
+                                         body, strlen(body), kUsbMaxJsonDepth);
     }
   } else if (strcmp(cmd, "scan") == 0) {
     if (cb->on_scan != NULL) {
-      cb->on_scan(body, sizeof(body));
-      body[sizeof(body) - 1u] = '\0';
+      cb->on_scan(body, body_cap);
+      body[body_cap - 1u] = '\0';
+      body_ok = (body[0] != '\0') && precheck_json_object_depth(
+                                         body, strlen(body), kUsbMaxJsonDepth);
     }
   } else if (strcmp(cmd, "set_wifi") == 0) {
     const cJSON* ssid = cJSON_GetObjectItemCaseSensitive(root, "ssid");
     const cJSON* psk = cJSON_GetObjectItemCaseSensitive(root, "psk");
+    int n = 0;
     if (!cJSON_IsString(ssid) || ssid->valuestring == NULL ||
         ssid->valuestring[0] == '\0' || strlen(ssid->valuestring) > 32u) {
-      snprintf(body, sizeof(body), "{\"prv\":\"err\",\"err\":\"bad_ssid\"}");
+      n = snprintf(body, body_cap, "{\"prv\":\"err\",\"err\":\"bad_ssid\"}");
     } else {
       /* 密码允许省略、JSON null 或字符串；其他类型一律拒绝防类型混淆。 */
       const char* psk_str = "";
@@ -107,33 +177,33 @@ bool usb_config_link_process_line(const char* line, size_t len,
       }
       const size_t psk_len = strlen(psk_str);
       if (!psk_type_ok || psk_len > 63u || (psk_len > 0u && psk_len < 8u)) {
-        snprintf(body, sizeof(body), "{\"prv\":\"err\",\"err\":\"bad_psk\"}");
+        n = snprintf(body, body_cap, "{\"prv\":\"err\",\"err\":\"bad_psk\"}");
       } else if (cb->on_set_wifi != NULL &&
                  cb->on_set_wifi(ssid->valuestring, psk_str)) {
-        snprintf(body, sizeof(body),
-                 "{\"prv\":\"ack\",\"cmd\":\"set_wifi\","
-                 "\"status\":\"connecting\"}");
+        n = snprintf(body, body_cap,
+                     "{\"prv\":\"ack\",\"cmd\":\"set_wifi\","
+                     "\"status\":\"connecting\"}");
       } else {
-        snprintf(body, sizeof(body), "{\"prv\":\"err\",\"err\":\"busy\"}");
+        n = snprintf(body, body_cap, "{\"prv\":\"err\",\"err\":\"busy\"}");
       }
     }
+    body_ok = (n > 0 && (size_t)n < body_cap);
   } else if (strcmp(cmd, "factory_reset") == 0) {
     const bool ok =
         (cb->on_factory_reset != NULL) ? cb->on_factory_reset() : false;
-    snprintf(body, sizeof(body),
-             "{\"prv\":\"ack\",\"cmd\":\"factory_reset\",\"status\":\"%s\"}",
-             ok ? "ok" : "err");
+    const int n = snprintf(
+        body, body_cap,
+        "{\"prv\":\"ack\",\"cmd\":\"factory_reset\",\"status\":\"%s\"}",
+        ok ? "ok" : "err");
+    body_ok = (n > 0 && (size_t)n < body_cap);
   } else {
-    snprintf(body, sizeof(body), "{\"prv\":\"err\",\"err\":\"unknown_cmd\"}");
+    const int n =
+        snprintf(body, body_cap, "{\"prv\":\"err\",\"err\":\"unknown_cmd\"}");
+    body_ok = (n > 0 && (size_t)n < body_cap);
   }
 
   scrub_and_delete_json(root);
-  if (body[0] == '\0') {
-    return false;
-  }
-
-  const int n = snprintf(out_resp, resp_cap, "@PRV:%s", body);
-  if (n <= 0 || (size_t)n >= resp_cap) {
+  if (!body_ok || body[0] == '\0') {
     out_resp[0] = '\0';
     return false;
   }
@@ -146,7 +216,6 @@ bool usb_config_link_process_line(const char* line, size_t len,
 #include "cyw43.h"
 #include "heartbeat.h"
 #include "pico/stdlib.h"
-#include "semphr.h"
 #include "softap_portal.h"
 #include "system_state.h"
 #include "task.h"
@@ -154,7 +223,7 @@ bool usb_config_link_process_line(const char* line, size_t len,
 
 /** @brief USB CDC 配网任务缓冲区与调度参数常量。 */
 enum {
-  kUsbLineBufSize = 256u, /**< 单行输入缓冲区字节数（含结尾 NUL） */
+  kUsbLineBufSize = 512u, /**< 单行输入缓冲区字节数（含结尾 NUL） */
   kUsbRespBufSize = 512u, /**< 单行应答帧缓冲区字节数（含 "@PRV:"） */
   kUsbTxBufSize = 520u, /**< 发送行缓冲区字节数（含结尾换行与 NUL） */
   kUsbTaskStackWords = 1024u, /**< 任务栈大小（字，4 KB） */
@@ -163,20 +232,24 @@ enum {
   kUsbMaxDrainPerTick = 512u, /**< 单拍最多读取字节数，防持续灌包饿死 Core 0 */
 };
 
-/* 静态互斥量与缓冲区：避免占任务栈，并在发送 stdout 时防止与其他日志交错。 */
-static StaticSemaphore_t s_stdout_mutex_buf;
-static SemaphoreHandle_t s_stdout_mutex = NULL;
+/*
+ * 以下静态缓冲区仅由 usb_config_link_task 单一任务独占访问，
+ * 避免在 4 KB 任务栈上分配大数组；跨任务写 stdout 由 pico_stdio_usb
+ * 内部互斥锁按单次 fwrite() 调用串行化。
+ */
 static bool s_started = false;
 static char s_tx_line[kUsbTxBufSize];
 static char s_rx_line[kUsbLineBufSize];
 static char s_resp_buf[kUsbRespBufSize];
 
-/** @brief 在互斥锁保护下向 USB CDC stdout 原子输出带换行的协议帧。 */
+/**
+ * @brief 以单次 fwrite() 向 USB CDC stdout 输出完整协议帧（含末尾换行）。
+ *
+ * 仅由 usb_config_link_task 调用，独占 s_tx_line；整帧一次写入 stdout，
+ * 借助 pico_stdio_usb 内部锁避免与其他任务日志字节交错。
+ */
 static void usb_send_framed(const char* framed) {
-  if (framed == NULL || s_stdout_mutex == NULL) {
-    return;
-  }
-  if (xSemaphoreTake(s_stdout_mutex, portMAX_DELAY) != pdTRUE) {
+  if (framed == NULL) {
     return;
   }
   const int n = snprintf(s_tx_line, sizeof(s_tx_line), "%s\n", framed);
@@ -184,7 +257,6 @@ static void usb_send_framed(const char* framed) {
     (void)fwrite(s_tx_line, 1u, (size_t)n, stdout);
     (void)fflush(stdout);
   }
-  (void)xSemaphoreGive(s_stdout_mutex);
 }
 
 /** @brief 设备端 info 回调：汇总固件版本、MAC、联网状态、主题与 RSSI。 */
@@ -192,7 +264,9 @@ static void dev_on_info(char* out_json, size_t cap) {
   SystemSnapshot snap;
   system_state_get_snapshot(&snap);
   uint8_t mac[6] = {0};
-  (void)cyw43_hal_get_mac(CYW43_ITF_STA, mac);
+  if (wifi_manager_is_network_ready() || wifi_manager_is_ap_active()) {
+    (void)cyw43_hal_get_mac(CYW43_ITF_STA, mac);
+  }
   snprintf(out_json, cap,
            "{\"prv\":\"info\",\"fw\":\"%s\","
            "\"mac\":\"%02X%02X%02X%02X%02X%02X\","
@@ -235,7 +309,7 @@ static void usb_config_link_task(void* arg) {
   for (;;) {
     for (size_t drained = 0u; drained < kUsbMaxDrainPerTick; ++drained) {
       const int ch = getchar_timeout_us(0);
-      if (ch == PICO_ERROR_TIMEOUT) {
+      if (ch < 0) {
         break;
       }
       if (ch == '\r' || ch == '\n') {
@@ -253,13 +327,21 @@ static void usb_config_link_task(void* arg) {
         overflow = false;
         has_nul = false;
       } else if (ch == 0) {
-        /* 行内出现 NUL 字节时标记整行无效，丢弃至换行防截断绕过。 */
+        /* 行内出现 NUL 字节时立即擦除已收内容并标记整行无效，丢弃至换行。 */
+        if (pos > 0u) {
+          secure_memzero(s_rx_line, pos);
+          pos = 0u;
+        }
         has_nul = true;
       } else if (!overflow && !has_nul) {
         if (pos + 1u < sizeof(s_rx_line)) {
           s_rx_line[pos++] = (char)ch;
         } else {
-          /* 超长行丢弃剩余字节直到换行，绝不把截断片段送入解析器。 */
+          /* 超长行立即擦除已收内容并丢弃剩余字节直到换行，防截断片段解析。 */
+          if (pos > 0u) {
+            secure_memzero(s_rx_line, pos);
+            pos = 0u;
+          }
           overflow = true;
         }
       }
@@ -271,12 +353,6 @@ static void usb_config_link_task(void* arg) {
 bool usb_config_link_start(void) {
   if (s_started) {
     return true;
-  }
-  if (s_stdout_mutex == NULL) {
-    s_stdout_mutex = xSemaphoreCreateMutexStatic(&s_stdout_mutex_buf);
-    if (s_stdout_mutex == NULL) {
-      return false;
-    }
   }
   TaskHandle_t task = NULL;
   const BaseType_t created =

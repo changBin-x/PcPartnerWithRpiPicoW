@@ -17,6 +17,7 @@ typedef struct {
   int reset_calls;
   bool set_wifi_ret;
   bool reset_ret;
+  size_t last_scan_cap;
   char last_ssid[64];
   char last_psk[128];
 } MockState;
@@ -41,9 +42,17 @@ static void mock_on_info(char* out_json, size_t cap) {
 /** @brief 桩：返回模拟扫描结果 JSON。 */
 static void mock_on_scan(char* out_json, size_t cap) {
   ++s_mock.scan_calls;
+  s_mock.last_scan_cap = cap;
   snprintf(out_json, cap,
            "{\"prv\":\"scan_res\",\"aps\":[{\"ssid\":\"Home\","
            "\"rssi\":-45,\"auth\":1}]}");
+}
+
+/** @brief 桩：返回空列表扫描结果并记录收到的输出缓冲容量。 */
+static void mock_on_scan_empty_list(char* out_json, size_t cap) {
+  ++s_mock.scan_calls;
+  s_mock.last_scan_cap = cap;
+  snprintf(out_json, cap, "{\"prv\":\"scan_res\",\"aps\":[]}");
 }
 
 /** @brief 桩：写入空串，模拟回调未产出任何正文。 */
@@ -186,7 +195,29 @@ static void test_set_wifi_variants_and_busy(void) {
   assert(s_mock.last_psk[0] == '\0');
   assert(strstr(resp, "\"status\":\"connecting\"") != NULL);
 
-  /* 4e. 最大长度边界：32 字节 SSID + 63 字节 PSK。 */
+  /* 4e. 最小与最大长度边界：1+8 字节及 32+63 字节 SSID/PSK。 */
+  reset_mock(true, true);
+  const char* min_line =
+      "{\"prv\":\"set_wifi\",\"ssid\":\"A\",\"psk\":\"12345678\"}";
+  assert(usb_config_link_process_line(min_line, strlen(min_line), &cb, resp,
+                                      sizeof(resp)));
+  assert(s_mock.set_wifi_calls == 1);
+  assert(strcmp(s_mock.last_ssid, "A") == 0);
+  assert(strcmp(s_mock.last_psk, "12345678") == 0);
+  assert(strstr(resp, "\"status\":\"connecting\"") != NULL);
+
+  /* JSON 转义字符：SSID 与 PSK 中的 \" 与 \\ 正确解码。 */
+  reset_mock(true, true);
+  const char* esc_line =
+      "{\"prv\":\"set_wifi\",\"ssid\":\"A\\\"B\\\\C\","
+      "\"psk\":\"12\\\"34\\\\5678\"}";
+  assert(usb_config_link_process_line(esc_line, strlen(esc_line), &cb, resp,
+                                      sizeof(resp)));
+  assert(s_mock.set_wifi_calls == 1);
+  assert(strcmp(s_mock.last_ssid, "A\"B\\C") == 0);
+  assert(strcmp(s_mock.last_psk, "12\"34\\5678") == 0);
+  assert(strstr(resp, "\"status\":\"connecting\"") != NULL);
+
   char ssid32[33];
   char psk63[64];
   char max_line[256];
@@ -371,6 +402,51 @@ static void test_security_and_boundary_guards(void) {
                                        resp, sizeof(resp)));
   assert(!usb_config_link_process_line(scan_line, strlen(scan_line), &blank_cb,
                                        resp, sizeof(resp)));
+
+  /* 非 NUL 结尾输入切片严格按 len 截断，忽略后续垃圾字节。 */
+  reset_mock(true, true);
+  const char* slice = "{\"prv\":\"info\"}GARBAGE";
+  assert(usb_config_link_process_line(slice, 14u, &cb, resp, sizeof(resp)));
+  assert(s_mock.info_calls == 1);
+  assert(strncmp(resp, "@PRV:", 5u) == 0);
+  assert(strstr(resp, "\"fw\":\"1.5.0\"") != NULL);
+
+  /* 深度嵌套 JSON（对象 5 层、64 层数组）必须被预检拒绝防递归爆栈。 */
+  reset_mock(true, true);
+  const char* deep_obj = "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":1}}}}}";
+  memset(resp, 0x5A, sizeof(resp));
+  assert(!usb_config_link_process_line(deep_obj, strlen(deep_obj), &cb, resp,
+                                       sizeof(resp)));
+  assert(resp[0] == '\0');
+
+  const char* deep_prv_obj =
+      "{\"prv\":\"info\",\"a\":{\"b\":{\"c\":{\"d\":{\"e\":1}}}}}";
+  memset(resp, 0x5A, sizeof(resp));
+  assert(!usb_config_link_process_line(deep_prv_obj, strlen(deep_prv_obj), &cb,
+                                       resp, sizeof(resp)));
+  assert(resp[0] == '\0');
+  assert(s_mock.info_calls == 0);
+
+  char deep_arr[160];
+  memset(deep_arr, '[', 64u);
+  memset(deep_arr + 64u, ']', 64u);
+  deep_arr[128] = '\0';
+  memset(resp, 0x5A, sizeof(resp));
+  assert(
+      !usb_config_link_process_line(deep_arr, 128u, &cb, resp, sizeof(resp)));
+  assert(resp[0] == '\0');
+
+  /* 小 resp_cap 时 on_scan 收到精确的 resp_cap - 5，避免截断溢出。 */
+  reset_mock(true, true);
+  UsbConfigCallbacks small_scan_cb = cb;
+  small_scan_cb.on_scan = mock_on_scan_empty_list;
+  char small_resp[64];
+  assert(usb_config_link_process_line(scan_line, strlen(scan_line),
+                                      &small_scan_cb, small_resp,
+                                      sizeof(small_resp)));
+  assert(s_mock.scan_calls == 1);
+  assert(s_mock.last_scan_cap == sizeof(small_resp) - 5u);
+  assert(strcmp(small_resp, "@PRV:{\"prv\":\"scan_res\",\"aps\":[]}") == 0);
 
   /* 宿主机桩函数固定返回 false。 */
   assert(!usb_config_link_start());
