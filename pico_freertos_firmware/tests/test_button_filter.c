@@ -70,6 +70,54 @@ int main(void) {
     return EXIT_FAILURE;
   }
 
-  printf("PASS: 消抖行为符合规格 §4.1\n");
+  /* 长按 3 秒（150 拍）：按住 155 拍应只触发一次 kButtonLongPress，
+   * 持续按住和释放时不得重复触发。 */
+  button_filter_reset(&filter);
+  unsigned ex_clicks = 0;
+  unsigned long_presses = 0;
+  for (unsigned i = 0; i < 155u; ++i) {
+    ButtonEvent ev = button_filter_update_ex(&filter, true);
+    if (ev == kButtonClick) {
+      ++ex_clicks;
+    } else if (ev == kButtonLongPress) {
+      ++long_presses;
+    }
+  }
+  if (ex_clicks != 1u || long_presses != 1u) {
+    printf("FAIL: 长按 155 拍应触发 1 次单击和 1 次长按（实际 %u/%u）\n",
+           ex_clicks, long_presses);
+    return EXIT_FAILURE;
+  }
+  for (unsigned i = 0; i < 10u; ++i) {
+    if (button_filter_update_ex(&filter, false) != kButtonNone) {
+      printf("FAIL: 长按释放过程不应产生事件\n");
+      return EXIT_FAILURE;
+    }
+  }
+
+  /* 短按并在 150 拍前释放：只触发 kButtonClick，不触发 kButtonLongPress。 */
+  ex_clicks = 0;
+  long_presses = 0;
+  for (unsigned i = 0; i < 149u; ++i) {
+    ButtonEvent ev = button_filter_update_ex(&filter, true);
+    if (ev == kButtonClick) {
+      ++ex_clicks;
+    } else if (ev == kButtonLongPress) {
+      ++long_presses;
+    }
+  }
+  for (unsigned i = 0; i < 4u; ++i) {
+    if (button_filter_update_ex(&filter, false) != kButtonNone) {
+      printf("FAIL: 短按释放过程不应产生事件\n");
+      return EXIT_FAILURE;
+    }
+  }
+  if (ex_clicks != 1u || long_presses != 0u) {
+    printf("FAIL: 未满 150 拍释放应仅触发 1 次单击（实际 %u/%u）\n", ex_clicks,
+           long_presses);
+    return EXIT_FAILURE;
+  }
+
+  printf("PASS: 消抖与长按行为符合规格\n");
   return EXIT_SUCCESS;
 }

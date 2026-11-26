@@ -16,7 +16,7 @@
 
 #include <stdbool.h>
 
-/** @brief 输入源：每次调用 poll_click() 采样一拍。 */
+/** @brief 输入源：每次调用 poll_click() 采样一拍，并可查询长按事件。 */
 typedef struct {
   /**
    * @brief 采样一次按键，返回是否发生了一次「按下」。
@@ -25,6 +25,12 @@ typedef struct {
    * 返回 true 表示本次应当推进一个主题。
    */
   bool (*poll_click)(void);
+  /**
+   * @brief 查询并消费一次 3 秒长按事件（可选，可为 NULL）。
+   *
+   * @return 若最近一拍采样触发了 3 秒长按则返回 true。
+   */
+  bool (*poll_long_press)(void);
 } UiInputSource;
 
 #endif /* PICO_FREERTOS_FIRMWARE_INCLUDE_UI_INPUT_H_ */

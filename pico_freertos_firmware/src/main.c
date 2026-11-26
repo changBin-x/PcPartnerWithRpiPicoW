@@ -23,12 +23,15 @@
 #include "board_button.h"
 #include "firmware_checkin.h"
 #include "network_start.h"
+#include "softap_portal.h"
 #include "supervisor.h"
 #include "supervisor_monitor.h"
 #include "system_state.h"
 #include "theme_commit_task.h"
 #include "theme_storage.h"
 #include "ui_render.h"
+#include "usb_config_link.h"
+#include "wifi_manager.h"
 
 /* 心跳任务参数。签到周期 1 秒，但日志每 30 秒才打一行——串口是给人看的，
  * 每秒刷屏会把真正有用的告警冲走。 */
@@ -208,6 +211,8 @@ int main(void) {
   /* 显示与网络都只创建任务，初始化在各自任务内完成；显示侧不返回状态，
    * 任务内部的失败会自行打印并置为无输出，不影响 Core 0 的网络业务。 */
   ui_render_set_input_source(&kBoardInput);
+  ui_render_set_long_press_cb(wifi_manager_request_provision);
+  softap_portal_init_sync();
   if (!ui_render_start_task()) {
     /* 显示起不来时不要拖着监督任务一起复位：摘掉这个槽位，设备至少还能
      * 联网、还能把状态送到串口。 */
@@ -215,6 +220,9 @@ int main(void) {
   }
   if (!network_start()) {
     printf("网络任务创建失败，设备将离线运行。\n");
+  }
+  if (!usb_config_link_start()) {
+    printf("USB 配网监听启动失败。\n");
   }
 
   /* RP2040 SMP 端口会在启动调度器时自行拉起 Core 1。 */

@@ -85,27 +85,27 @@ void system_state_init(void) {
 }
 
 void system_state_update_metrics(const PcMetricsData* metrics,
-                                  uint32_t current_tick) {
+                                 uint32_t current_tick) {
   if (metrics == NULL) {
     return;
   }
 
   /* 秒级历史：每个合法包落一个槽（1Hz 包节奏即 24 秒趋势）。越界值
    * 落 kMetricHistoryInvalid 占位，供波形层区分「无数据」与「0%」。 */
-  const uint8_t clamped_cpu =
-      (metrics->cpu >= 0.0f && metrics->cpu <= 100.0f)
-          ? (uint8_t)(metrics->cpu + 0.5f)
-          : kMetricHistoryInvalid;
-  const uint8_t clamped_ram =
-      (metrics->ram >= 0.0f && metrics->ram <= 100.0f)
-          ? (uint8_t)(metrics->ram + 0.5f)
-          : kMetricHistoryInvalid;
+  const uint8_t clamped_cpu = (metrics->cpu >= 0.0f && metrics->cpu <= 100.0f)
+                                  ? (uint8_t)(metrics->cpu + 0.5f)
+                                  : kMetricHistoryInvalid;
+  const uint8_t clamped_ram = (metrics->ram >= 0.0f && metrics->ram <= 100.0f)
+                                  ? (uint8_t)(metrics->ram + 0.5f)
+                                  : kMetricHistoryInvalid;
 
   STATE_LOCK();
   s_global_snapshot.metrics = *metrics;
   s_global_snapshot.last_pc_metric_tick = current_tick;
   s_global_snapshot.pc_online = true;
-  s_global_snapshot.ui_mode = kUiModeDashboard;
+  if (s_global_snapshot.ui_mode != kUiModeProvision) {
+    s_global_snapshot.ui_mode = kUiModeDashboard;
+  }
 
   s_global_snapshot.cpu_history[s_global_snapshot.history_next] = clamped_cpu;
   s_global_snapshot.ram_history[s_global_snapshot.history_next] = clamped_ram;
@@ -162,13 +162,35 @@ void system_state_set_theme(UiThemeId theme_id) {
   STATE_UNLOCK();
 }
 
+void system_state_set_provision(const ProvisionUiData* provision) {
+  if (provision == NULL) {
+    return;
+  }
+  STATE_LOCK();
+  s_global_snapshot.provision = *provision;
+  s_global_snapshot.ui_mode = kUiModeProvision;
+  STATE_UNLOCK();
+}
+
+void system_state_exit_provision(void) {
+  STATE_LOCK();
+  memset(&s_global_snapshot.provision, 0, sizeof(s_global_snapshot.provision));
+  if (s_global_snapshot.ui_mode == kUiModeProvision) {
+    s_global_snapshot.ui_mode =
+        s_global_snapshot.pc_online ? kUiModeDashboard : kUiModeClock;
+  }
+  STATE_UNLOCK();
+}
+
 void system_state_check_timeouts(uint32_t current_tick) {
   STATE_LOCK();
   if (s_global_snapshot.pc_online) {
     uint32_t elapsed = current_tick - s_global_snapshot.last_pc_metric_tick;
     if (elapsed > kPcMetricTimeoutMs) {
       s_global_snapshot.pc_online = false;
-      s_global_snapshot.ui_mode = kUiModeClock;
+      if (s_global_snapshot.ui_mode != kUiModeProvision) {
+        s_global_snapshot.ui_mode = kUiModeClock;
+      }
     }
   }
   STATE_UNLOCK();

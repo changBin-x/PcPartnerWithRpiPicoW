@@ -28,4 +28,30 @@ bool wifi_manager_is_ap_active(void);
  * 未连接或宿主构建下返回 0。 */
 int wifi_manager_get_rssi(void);
 
+/**
+ * @brief 提交新 Wi-Fi 凭据触发试连；连上后按 persist 决定是否落盘。
+ *
+ * @param ssid    目标 Wi-Fi 名称（1..32 字节）。
+ * @param psk     目标 Wi-Fi 密码（0 或 8..63 字节；NULL 视为空串）。
+ * @param persist 为 true 时试连成功后写入 Sector 510。
+ * @return true 表示已受理并通知 Wi-Fi 任务；false 表示入参非法或宿主桩。
+ */
+bool wifi_manager_request_connect(const char* ssid, const char* psk,
+                                  bool persist);
+
+/** @brief 请求立即切入 SoftAP 配网引导模式（如长按按键 3 秒）。 */
+void wifi_manager_request_provision(void);
+
+/** @brief 通知 Wi-Fi 任务配对码已锁定，由其统一关闭 AP 与后续处理。 */
+void wifi_manager_request_lockout_exit(void);
+
+/**
+ * @brief 恢复出厂设置：擦除 Sector 510 凭据并请求重新进入配网。
+ *
+ * 不在调用线程同步重启，以便 USB CDC 先向客户端回传 ACK。
+ *
+ * @return true 表示 Sector 510 擦除并回读确认成功；false 表示失败或宿主桩。
+ */
+bool wifi_manager_factory_reset(void);
+
 #endif /* PICO_FREERTOS_FIRMWARE_INCLUDE_WIFI_MANAGER_H_ */

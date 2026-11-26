@@ -31,14 +31,16 @@ enum {
   kRenderPeriodMs = 20,                             /**< 渲染节拍 */
   kSliceCount = kDisplayHeight / kDisplaySliceRows, /**< 切片数 */
   kRenderStackWords = 512,                          /**< 渲染任务栈 */
-  kRenderPriority = 3,                              /**< 渲染任务优先级 */
-  kMaxDirtyRects = 8,                               /**< 单帧脏矩形上限 */
+  kRenderPriority = 3, /**< 渲染任务优先级 */
+  kMaxDirtyRects = 8,  /**< 单帧脏矩形上限 */
 };
 
 /** @brief 双缓冲条带。 */
 static uint16_t s_slice_buffers[2][kDisplaySlicePixels];
 /** @brief 按键输入源。 */
 static const UiInputSource* s_input_source;
+/** @brief 3 秒长按回调（在渲染任务节拍内调用）。 */
+static void (*s_long_press_cb)(void);
 /** @brief 字库是否就绪。 */
 static bool s_initialized;
 
@@ -532,7 +534,7 @@ static void bento_page_a(const UiSurface* s, const SystemSnapshot* snap,
      * "CPU:AMD64" 被截成 "CPU:A"；大数值居中已携同信息，右上角不重复。 */
     text_fit(s, x + 4, y + 3, 8, x + tile_w - 4, p->muted, p->surface, name);
     format_percent(i == 0 ? snap->metrics.cpu : snap->metrics.gpu, valid, value,
-                    sizeof value);
+                   sizeof value);
     snprintf(buf, sizeof buf, "%s%%", value);
     text_at(s, x + 4, y + 18, 15, color, p->surface, buf);
     text_at(s, x + 4, y + 40, 8, p->dim, p->surface,
@@ -658,7 +660,8 @@ static void scope_row(const UiSurface* s, int y, const char* tag, float value,
   if (history != NULL && history_valid && valid) {
     for (int i = 0; i < 12; ++i) {
       /* i=0 最旧（sample_idx 从 22 递减到 2）；i=11 最新前一个。 */
-      const uint8_t sample = history_nth(history, history_next, 2 + (11 - i) * 2);
+      const uint8_t sample =
+          history_nth(history, history_next, 2 + (11 - i) * 2);
       if (sample == kMetricHistoryInvalid) {
         continue;
       }
@@ -687,7 +690,7 @@ static void scope_row(const UiSurface* s, int y, const char* tag, float value,
 }
 /** @brief 示波：页面 A（三通道监控）。 */
 static void scope_page_a(const UiSurface* s, const SystemSnapshot* snap,
-                          const UiThemePalette* p) {
+                         const UiThemePalette* p) {
   char buf[48];
   gfx_clear(s, p->bg);
   gfx_fill(s, 0, 0, kUiScreenWidth, 10, p->surface_hi);
@@ -711,8 +714,8 @@ static void scope_page_a(const UiSurface* s, const SystemSnapshot* snap,
   scope_row(s, 12, cpu_title, snap->metrics.cpu, snap->pc_online, p->accent, p,
             snap->cpu_history, snap->history_next, snap->history_valid);
   scope_row(s, 56, gpu_title, snap->metrics.gpu,
-            snap->pc_online && snap->metrics.gpu_valid, p->muted, p,
-            NULL, 0, false); /* 协议无 GPU 历史通道，走锯齿占位 */
+            snap->pc_online && snap->metrics.gpu_valid, p->muted, p, NULL, 0,
+            false); /* 协议无 GPU 历史通道，走锯齿占位 */
   scope_row(s, 100, ram_title, snap->metrics.ram, snap->pc_online, p->warn, p,
             snap->ram_history, snap->history_next, snap->history_valid);
 
@@ -729,7 +732,7 @@ static void scope_page_a(const UiSurface* s, const SystemSnapshot* snap,
 
 /** @brief 示波：页面 B（时序遥测）。 */
 static void scope_page_b(const UiSurface* s, const SystemSnapshot* snap,
-                          const UiThemePalette* p) {
+                         const UiThemePalette* p) {
   char buf[48];
   gfx_clear(s, p->bg);
   gfx_fill(s, 0, 0, kUiScreenWidth, 10, p->surface_hi);
@@ -824,7 +827,7 @@ static void hud_item(const UiSurface* s, int y, const char* code,
 
 /** @brief HUD：页面 A（战术抬头）。 */
 static void hud_page_a(const UiSurface* s, const SystemSnapshot* snap,
-                        const UiThemePalette* p) {
+                       const UiThemePalette* p) {
   char buf[48];
   gfx_clear(s, p->bg);
   char time_text[12];
@@ -868,7 +871,7 @@ static void hud_row(const UiSurface* s, int y, const char* key,
 
 /** @brief HUD：页面 B（战术巡检）。 */
 static void hud_page_b(const UiSurface* s, const SystemSnapshot* snap,
-                        const UiThemePalette* p) {
+                       const UiThemePalette* p) {
   char buf[48];
   char lunar[40];
   gfx_clear(s, p->bg);
@@ -895,12 +898,52 @@ static void hud_page_b(const UiSurface* s, const SystemSnapshot* snap,
              snap->clock.time_synced ? "时间源锁定" : "时间源对时中");
 }
 
+/* -------------------------------------------------------------- 配网引导页 */
+
+/** @brief 绘制 Wi-Fi 配网引导页（热点名、6 位配对码与状态提示）。 */
+static void ui_render_provision(const UiSurface* s, const SystemSnapshot* snap,
+                                const UiThemePalette* p) {
+  const char* ap_ssid = (snap->provision.ap_ssid[0] != '\0')
+                            ? snap->provision.ap_ssid
+                            : "桌面伴侣-0000";
+  const char* otp =
+      (snap->provision.otp[0] != '\0') ? snap->provision.otp : "000000";
+  const char* status_msg = (snap->provision.status_msg[0] != '\0')
+                               ? snap->provision.status_msg
+                               : "等待配网...";
+  const uint16_t status_color = (snap->provision.state == kProvisionFailed ||
+                                 snap->provision.state == kProvisionLockedOut)
+                                    ? p->error
+                                    : p->muted;
+
+  gfx_clear(s, p->bg);
+  gfx_fill(s, 0, 0, kUiScreenWidth, 14, p->surface_hi);
+  text_center(s, 3, 8, p->fg, p->surface_hi, "WIFI CONFIG");
+  gfx_fill(s, 0, 14, kUiScreenWidth, 1, p->line);
+
+  text_at(s, 6, 20, 8, p->muted, p->bg, "请连接热点或插 USB");
+  gfx_round_fill(s, 4, 33, 120, 26, 3, p->surface);
+  text_fit(s, 10, 40, 12, 118, p->fg, p->surface, ap_ssid);
+
+  text_at(s, 6, 66, 8, p->muted, p->bg, "配对码");
+  gfx_round_fill(s, 4, 79, 120, 38, 3, p->accent);
+  gfx_round_fill(s, 5, 80, 118, 36, 2, p->surface);
+  text_center(s, 86, 24, p->accent, p->surface, otp);
+
+  text_fit(s, 6, 126, 8, 122, status_color, p->bg, status_msg);
+  text_at(s, 6, 144, 8, p->dim, p->bg, "长按按键 3 秒重新进入");
+}
+
 /* -------------------------------------------------------------- 分发与切片 */
 
-/** @brief 按主题与页面分发到 10 个屏之一。 */
+/** @brief 按主题与页面分发到 10 个屏之一，或绘制配网引导页。 */
 static void render_frame(const UiSurface* surface,
                          const SystemSnapshot* snapshot) {
   const UiThemePalette* palette = ui_theme_get(snapshot->theme_id);
+  if (snapshot->ui_mode == kUiModeProvision) {
+    ui_render_provision(surface, snapshot, palette);
+    return;
+  }
   bool page_a = (snapshot->ui_mode == kUiModeDashboard);
   switch (snapshot->theme_id) {
     case kThemeTui:
@@ -951,6 +994,8 @@ bool ui_render_init(void) {
 void ui_render_set_input_source(const UiInputSource* source) {
   s_input_source = source;
 }
+
+void ui_render_set_long_press_cb(void (*cb)(void)) { s_long_press_cb = cb; }
 
 bool ui_render_draw_dirty(DisplayBackend* backend,
                           const SystemSnapshot* snapshot, const UiRect* rects,
@@ -1022,7 +1067,12 @@ static bool snapshot_changed(const SystemSnapshot* a, const SystemSnapshot* b) {
          a->weather.is_stale != b->weather.is_stale ||
          a->weather.temperature != b->weather.temperature ||
          strcmp(a->weather.city, b->weather.city) != 0 ||
-         strcmp(a->weather.weather, b->weather.weather) != 0;
+         strcmp(a->weather.weather, b->weather.weather) != 0 ||
+         a->provision.state != b->provision.state ||
+         a->provision.wrong_attempts != b->provision.wrong_attempts ||
+         strcmp(a->provision.ap_ssid, b->provision.ap_ssid) != 0 ||
+         strcmp(a->provision.otp, b->provision.otp) != 0 ||
+         strcmp(a->provision.status_msg, b->provision.status_msg) != 0;
 }
 
 int ui_render_collect_dirty_regions(const SystemSnapshot* previous,
@@ -1041,7 +1091,7 @@ int ui_render_collect_dirty_regions(const SystemSnapshot* previous,
   return 1;
 }
 
-#ifdef PICO_ON_DEVICE
+#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
 
 /** @brief 渲染任务：20 ms 一拍，推进状态机、采样按键、按脏区刷屏。 */
 static void vTaskUIRender(void* context) {
@@ -1068,6 +1118,10 @@ static void vTaskUIRender(void* context) {
         s_input_source->poll_click()) {
       system_state_set_theme(theme_switch_advance(current.theme_id, true));
       system_state_get_snapshot(&current);
+    }
+    if (s_input_source != NULL && s_input_source->poll_long_press != NULL &&
+        s_input_source->poll_long_press() && s_long_press_cb != NULL) {
+      s_long_press_cb();
     }
     UiRect dirty_rects[kMaxDirtyRects];
     const int dirty_count = ui_render_collect_dirty_regions(

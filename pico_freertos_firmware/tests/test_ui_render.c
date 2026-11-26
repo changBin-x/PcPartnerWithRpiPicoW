@@ -304,6 +304,64 @@ static void test_argument_validation(void) {
   CHECK(ui_render_draw_dirty(&backend, &snap, &rect, 0) == false);
 }
 
+static void test_provision_screen_renders(void) {
+  SystemSnapshot snap;
+  fill_snapshot(&snap);
+  ProvisionUiData prv = {
+      .ap_ssid = "桌面伴侣-A1B2",
+      .otp = "583412",
+      .state = kProvisionWaiting,
+      .wrong_attempts = 0u,
+      .status_msg = "等待连接热点或 USB",
+  };
+  system_state_set_provision(&prv);
+  system_state_get_snapshot(&snap);
+  CHECK(snap.ui_mode == kUiModeProvision);
+
+  DisplayBackend backend = make_backend();
+  const UiThemePalette* palette = ui_theme_get(snap.theme_id);
+  memset(g_frame, 0, sizeof(g_frame));
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  CHECK(count_ink(0, 0, kDisplayWidth, kDisplayHeight, palette->bg) > 300);
+
+  /* 配网脏区检测：状态文案变化时必须触发重绘。 */
+  SystemSnapshot next_snap = snap;
+  UiRect rects[8];
+  CHECK(ui_render_collect_dirty_regions(&snap, &next_snap, rects, 8) == 0);
+  snprintf(next_snap.provision.status_msg,
+           sizeof(next_snap.provision.status_msg), "配对码错误 请重试");
+  next_snap.provision.state = kProvisionFailed;
+  CHECK(ui_render_collect_dirty_regions(&snap, &next_snap, rects, 8) == 1);
+
+  /* 配网期间收到 PC 指标不得覆盖 kUiModeProvision。 */
+  system_state_update_metrics(&(PcMetricsData){.seq = 8,
+                                               .ts = 2,
+                                               .cpu = 25.0f,
+                                               .gpu = 0.0f,
+                                               .gpu_valid = false,
+                                               .ram = 50.0f,
+                                               .rx_mbps = 0.5f,
+                                               .tx_mbps = 0.2f},
+                              2000u);
+  system_state_get_snapshot(&snap);
+  CHECK(snap.ui_mode == kUiModeProvision);
+
+  /* pc_online 为 true 时退出配网应恢复 kUiModeDashboard。 */
+  system_state_exit_provision();
+  system_state_get_snapshot(&snap);
+  CHECK(snap.ui_mode == kUiModeDashboard);
+
+  /* pc_online 超时为 false 时，配网期间超时不覆盖模式，退出后恢复时钟页。 */
+  system_state_set_provision(&prv);
+  system_state_check_timeouts(10000u);
+  system_state_get_snapshot(&snap);
+  CHECK(snap.ui_mode == kUiModeProvision);
+  CHECK(!snap.pc_online);
+  system_state_exit_provision();
+  system_state_get_snapshot(&snap);
+  CHECK(snap.ui_mode == kUiModeClock);
+}
+
 int main(void) {
   if (!asset_store_init()) {
     fprintf(stderr, "资源初始化失败\n");
@@ -320,6 +378,7 @@ int main(void) {
   test_scope_and_bento_stale_weather();
   test_clock_text_visible();
   test_argument_validation();
+  test_provision_screen_renders();
   if (g_failures != 0) {
     fprintf(stderr, "%d 项失败\n", g_failures);
     return 1;

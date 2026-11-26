@@ -28,7 +28,14 @@ void board_button_init(void);
  */
 bool board_button_poll_click(void);
 
-/** @brief 渲染任务使用的输入源，内部指向 board_button_poll_click()。 */
+/**
+ * @brief 查询并消费最近一次 3 秒长按事件。
+ *
+ * @return 若已检测到一次尚未消费的长按事件则返回 true。
+ */
+bool board_button_poll_long_press(void);
+
+/** @brief 渲染任务使用的输入源，提供单击与长按查询。 */
 extern const UiInputSource kBoardInput;
 
 #endif /* PICO_FREERTOS_FIRMWARE_INCLUDE_BOARD_BUTTON_H_ */

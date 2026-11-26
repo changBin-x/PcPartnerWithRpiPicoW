@@ -39,6 +39,13 @@ int ui_render_collect_dirty_regions(const SystemSnapshot* previous,
 void ui_render_set_input_source(const UiInputSource* source);
 
 /**
+ * @brief 登记 3 秒长按回调（如触发重新进入 Wi-Fi 配网）。
+ *
+ * @param cb 长按回调函数；传 NULL 表示禁用长按动作。
+ */
+void ui_render_set_long_press_cb(void (*cb)(void));
+
+/**
  * @brief 创建渲染任务并绑定到 Core 1。
  *
  * @return 创建成功返回 true；失败时调用方需要摘掉 UI 监视槽位。

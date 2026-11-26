@@ -84,6 +84,7 @@ add_library(cjson_lib STATIC ${CMAKE_CURRENT_LIST_DIR}/tests/cjson/cJSON.c)
 target_include_directories(cjson_lib PUBLIC
     ${CMAKE_CURRENT_LIST_DIR}/tests/cjson)
 target_compile_options(cjson_lib PRIVATE -w)
+target_compile_definitions(cjson_lib PRIVATE CJSON_NESTING_LIMIT=16)
 
 # ---------------------------------------------------------------------------
 # 只读资源（字模、农历表、根证书）
@@ -171,6 +172,7 @@ target_link_libraries(pico_status_screen PRIVATE
     pico_flash                # flash_safe_execute
     pico_cyw43_arch_lwip_sys_freertos
     pico_mbedtls
+    pico_rand
     pico_stdlib)
 
 pico_enable_stdio_usb(pico_status_screen 1)

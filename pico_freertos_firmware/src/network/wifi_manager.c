@@ -1,33 +1,41 @@
 /**
  * @file wifi_manager.c
- * @brief CYW43439 联网管理：初始化、连接、掉线检测与指数退避重试。
+ * @brief CYW43439 联网管理：双源凭据、SoftAP 配网、试连回滚与退避重连。
  *
- * 所有工作在 Core 0 的独立任务中完成。SSID 未配置时只打印一条中文
- * 提示并结束任务，不阻塞其他模块，也不做无意义的重连。
+ * 所有无线模式切换与连接均在 Core 0 的独立任务中串行完成：
+ *  - 启动时优先读取 Sector 510 持久化凭据，其次回退编译期密钥，皆空则进配网；
+ *  - 支持 SoftAP/USB 提交新凭据试连，失败自动保留旧凭据回滚；
+ *  - 支持 3 秒长按重配与 USB 恢复出厂设置。
  */
 
 #include "wifi_manager.h"
 
 #include <stdint.h>
 
-#ifdef PICO_ON_DEVICE
+#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
 
+#include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "FreeRTOS.h"
 #include "cyw43.h"
+#include "firmware_checkin.h"
 #include "firmware_secrets.h"
 #include "pico/cyw43_arch.h"
-#include "firmware_checkin.h"
+#include "softap_portal.h"
 #include "system_state.h"
 #include "task.h"
+#include "wifi_cred_store.h"
 
-#endif /* PICO_ON_DEVICE */
+#endif /* defined(PICO_ON_DEVICE) && PICO_ON_DEVICE */
 
 /* 单次连接尝试的超时时间。 */
 #define kWifiConnectTimeoutMs 15000u
 /* 已连接时的掉线轮询周期。 */
 #define kWifiStatusPollMs 1000u
+/* SoftAP 配网等待循环的轮询周期。 */
+#define kWifiProvisionPollMs 500u
 /* Wi-Fi 管理任务栈（字），4KB。 */
 #define kWifiTaskStackWords 1024u
 /* Wi-Fi 管理任务优先级，低于 UDP 接收任务。 */
@@ -46,12 +54,20 @@ static const uint32_t kBackoffDelaysMs[kWifiBackoffCount] = {
 static volatile bool s_connected = false;
 static volatile bool s_network_ready = false;
 static volatile bool s_ap_active = false;
-#ifdef PICO_ON_DEVICE
-/* 通过 volatile 指针读取 SSID，避免编译器在 SSID 为空字符串时把
- * 后面的 CYW43 初始化与重连代码整段做常量折叠掉；当前未配置 Wi-Fi
- * 时也要让连接路径留在镜像里，换入凭据重新构建后即可使用。 */
+#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
+/* 通过 volatile 指针读取编译期凭据，避免空串时被常量折叠掉连接路径。 */
 static const char* volatile s_wifi_ssid = kFirmwareWifiSsid;
+static const char* volatile s_wifi_psk = kFirmwareWifiPassword;
 static bool s_started = false;
+
+/* 下列凭据与请求状态可能被 USB/UDP/UI 任务并发更新，均在临界区内短拷贝。 */
+static WifiCred s_active_cred;
+static volatile bool s_has_active_cred = false;
+static WifiCred s_pending_cred;
+static bool s_pending_persist = false;
+static volatile bool s_has_pending_connect = false;
+static volatile bool s_provision_requested = false;
+static volatile bool s_lockout_exit_requested = false;
 #endif
 
 uint32_t wifi_manager_backoff_delay_ms(int attempt) {
@@ -70,28 +86,94 @@ bool wifi_manager_is_network_ready(void) { return s_network_ready; }
 
 bool wifi_manager_is_ap_active(void) { return s_ap_active; }
 
-#ifdef PICO_ON_DEVICE
+#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
 
-/* 退避期间的分片长度：每秒醒一次签到，避免长时间静默被监督任务误判。 */
-#define kWifiBackoffSliceMs 1000u
+/* 退避期间的分片长度：每 500 ms 醒一次签到并检查配网/试连请求。 */
+#define kWifiBackoffSliceMs 500u
+
+/** @brief 使用 volatile 写入清零敏感凭据内存，防止被编译器优化掉。 */
+static void secure_memzero(void* ptr, size_t len) {
+  volatile uint8_t* p = (volatile uint8_t*)ptr;
+  while (len-- > 0u) {
+    *p++ = 0u;
+  }
+}
+
+/** @brief 按密码是否为空选择 WPA2-AES 或开放认证方式。 */
+static uint32_t auth_for_psk(const char* psk) {
+  return (psk != NULL && psk[0] != '\0') ? CYW43_AUTH_WPA2_AES_PSK
+                                         : CYW43_AUTH_OPEN;
+}
+
+/** @brief 按优先级加载初始凭据：Sector 510 > 编译期密钥 > 进入配网。 */
+static void load_initial_cred(void) {
+  WifiCred loaded;
+  memset(&loaded, 0, sizeof(loaded));
+
+  if (wifi_cred_store_load(&loaded)) {
+    taskENTER_CRITICAL();
+    s_active_cred = loaded;
+    s_has_active_cred = true;
+    taskEXIT_CRITICAL();
+    printf("Wi-Fi 凭据来自 Flash Sector 510，SSID：%s\n", loaded.ssid);
+    secure_memzero(&loaded, sizeof(loaded));
+    return;
+  }
+
+  const char* ssid = s_wifi_ssid;
+  const char* psk = s_wifi_psk;
+  if (ssid != NULL && ssid[0] != '\0') {
+    snprintf(loaded.ssid, sizeof(loaded.ssid), "%s", ssid);
+    snprintf(loaded.psk, sizeof(loaded.psk), "%s", psk != NULL ? psk : "");
+    taskENTER_CRITICAL();
+    s_active_cred = loaded;
+    s_has_active_cred = true;
+    taskEXIT_CRITICAL();
+    printf("Wi-Fi 凭据来自编译期配置，SSID：%s\n", loaded.ssid);
+    secure_memzero(&loaded, sizeof(loaded));
+    return;
+  }
+
+  taskENTER_CRITICAL();
+  secure_memzero(&s_active_cred, sizeof(s_active_cred));
+  s_has_active_cred = false;
+  taskEXIT_CRITICAL();
+  printf("未找到可用 Wi-Fi 凭据，将进入 SoftAP 配网模式。\n");
+}
 
 static void wifi_manager_sleep_with_check_in(uint32_t total_ms) {
   uint32_t remaining = total_ms;
   while (remaining > 0u) {
+    if (s_has_pending_connect || s_provision_requested) {
+      return;
+    }
     uint32_t slice =
         remaining < kWifiBackoffSliceMs ? remaining : kWifiBackoffSliceMs;
     vTaskDelay(pdMS_TO_TICKS(slice));
     remaining -= slice;
     FIRMWARE_CHECK_IN(kSupervisorSlotWifi);
+    if (s_has_pending_connect || s_provision_requested) {
+      return;
+    }
   }
 }
 
-/* 已连接时每秒检查一次链路；掉线后立即重新连接。 */
+/* 已连接时每秒检查一次链路；掉线或收到配网/试连请求后立即返回。 */
 static void wifi_manager_wait_while_connected(void) {
   for (;;) {
     /* 已连接期间主循环停在这里，签到必须在这一层也有。 */
     FIRMWARE_CHECK_IN(kSupervisorSlotWifi);
+    if (s_has_pending_connect || s_provision_requested) {
+      s_connected = false;
+      system_state_set_wifi_status(false);
+      return;
+    }
     vTaskDelay(pdMS_TO_TICKS(kWifiStatusPollMs));
+    if (s_has_pending_connect || s_provision_requested) {
+      s_connected = false;
+      system_state_set_wifi_status(false);
+      return;
+    }
     /* 必须用 cyw43_tcpip_link_status：cyw43_wifi_link_status() 只会返回
      * CYW43_LINK_JOIN/DOWN/FAIL 等，永远不会返回 CYW43_LINK_UP（那是
      * 「netif 已启用 + 链路已通 + 已拿到 IP」的合成状态）。用错 API 会让
@@ -107,20 +189,122 @@ static void wifi_manager_wait_while_connected(void) {
   }
 }
 
+/** @brief 运行 SoftAP 配网循环，直到收到试连请求、重配请求或锁定退出。 */
+static void wifi_manager_run_provision_loop(void) {
+  taskENTER_CRITICAL();
+  s_provision_requested = false;
+  s_lockout_exit_requested = false;
+  taskEXIT_CRITICAL();
+
+  s_connected = false;
+  system_state_set_wifi_status(false);
+
+  if (softap_portal_start()) {
+    s_ap_active = true;
+    s_network_ready = true;
+  } else {
+    printf("SoftAP 配网热点启动失败。\n");
+  }
+
+  for (;;) {
+    FIRMWARE_CHECK_IN(kSupervisorSlotWifi);
+    if (s_has_pending_connect) {
+      return;
+    }
+    if (s_provision_requested) {
+      if (s_ap_active) {
+        softap_portal_stop_radio_only();
+        s_ap_active = false;
+      }
+      return;
+    }
+    if (s_lockout_exit_requested) {
+      taskENTER_CRITICAL();
+      s_lockout_exit_requested = false;
+      const bool has_old_cred = s_has_active_cred;
+      taskEXIT_CRITICAL();
+
+      /* 留出 500 ms 让锁定应答包通过 lwIP 发完再关无线。 */
+      vTaskDelay(pdMS_TO_TICKS(kWifiProvisionPollMs));
+      FIRMWARE_CHECK_IN(kSupervisorSlotWifi);
+      if (has_old_cred) {
+        softap_portal_stop();
+        s_ap_active = false;
+        return;
+      }
+      softap_portal_stop_radio_only();
+      s_ap_active = false;
+      /* 无旧凭据时保留屏幕锁定提示，等待 USB 配网或长按 3 秒重入。 */
+      while (!s_has_pending_connect && !s_provision_requested) {
+        FIRMWARE_CHECK_IN(kSupervisorSlotWifi);
+        vTaskDelay(pdMS_TO_TICKS(kWifiProvisionPollMs));
+      }
+      return;
+    }
+    vTaskDelay(pdMS_TO_TICKS(kWifiProvisionPollMs));
+  }
+}
+
+/** @brief 执行一次来自 SoftAP 或 USB 的试连；失败时保留原凭据回滚。 */
+static void wifi_manager_handle_pending_connect(int* attempt) {
+  WifiCred trial;
+  bool persist = false;
+  memset(&trial, 0, sizeof(trial));
+
+  taskENTER_CRITICAL();
+  trial = s_pending_cred;
+  persist = s_pending_persist;
+  secure_memzero(&s_pending_cred, sizeof(s_pending_cred));
+  s_pending_persist = false;
+  s_has_pending_connect = false;
+  taskEXIT_CRITICAL();
+
+  if (s_ap_active) {
+    softap_portal_stop();
+    s_ap_active = false;
+  }
+
+  cyw43_arch_enable_sta_mode();
+  printf("Wi-Fi 正在试连 SSID：%s\n", trial.ssid);
+  const int result = cyw43_arch_wifi_connect_timeout_ms(
+      trial.ssid, trial.psk, auth_for_psk(trial.psk), kWifiConnectTimeoutMs);
+  if (result == 0) {
+    taskENTER_CRITICAL();
+    s_active_cred = trial;
+    s_has_active_cred = true;
+    taskEXIT_CRITICAL();
+    if (persist) {
+      const WifiCredStorageResult save_rc = wifi_cred_store_save(&trial);
+      if (save_rc != kWifiCredOk) {
+        printf("Wi-Fi 凭据落盘失败（错误码 %d），仅保留内存态。\n",
+               (int)save_rc);
+      }
+    }
+    printf("Wi-Fi 试连成功：%s\n", trial.ssid);
+    secure_memzero(&trial, sizeof(trial));
+    s_connected = true;
+    system_state_set_wifi_status(true);
+    *attempt = 0;
+    wifi_manager_wait_while_connected();
+    return;
+  }
+
+  secure_memzero(&trial, sizeof(trial));
+  s_connected = false;
+  system_state_set_wifi_status(false);
+  printf("Wi-Fi 试连失败（错误码 %d），回滚既有凭据。\n", result);
+  if (!s_has_active_cred) {
+    taskENTER_CRITICAL();
+    s_provision_requested = true;
+    taskEXIT_CRITICAL();
+  }
+}
+
 static void wifi_manager_task(void* argument) {
   (void)argument;
 
-  const char* ssid = s_wifi_ssid;
-  if (ssid[0] == '\0') {
-    printf("Wi-Fi 未配置 SSID，跳过联网；时钟与本地界面继续运行。\n");
-    s_connected = false;
-    system_state_set_wifi_status(false);
-    /* 这是设计内行为，不是故障：把自己从监视里摘掉，否则监督任务会
-     * 一直等不到签到而反复复位整机。 */
-    FIRMWARE_CHECK_IN_DISABLE(kSupervisorSlotWifi);
-    vTaskDelete(NULL);
-    return;
-  }
+  softap_portal_init_sync();
+  load_initial_cred();
 
   int result = cyw43_arch_init();
   if (result != 0) {
@@ -131,27 +315,50 @@ static void wifi_manager_task(void* argument) {
     vTaskDelete(NULL);
     return;
   }
-  cyw43_arch_enable_sta_mode();
   s_network_ready = true;
-  printf("Wi-Fi 已初始化，准备连接 SSID：%s\n", ssid);
 
   int attempt = 0;
   for (;;) {
-    /* 连接成功后会一直在 wait_while_connected 里轮询，所以签到放在循环开头，
-     * 保证「已连上」和「在重连」两种状态都有心跳。 */
     FIRMWARE_CHECK_IN(kSupervisorSlotWifi);
-    result = cyw43_arch_wifi_connect_timeout_ms(ssid, kFirmwareWifiPassword,
-                                                CYW43_AUTH_WPA2_AES_PSK,
-                                                kWifiConnectTimeoutMs);
+
+    if (s_has_pending_connect) {
+      wifi_manager_handle_pending_connect(&attempt);
+      continue;
+    }
+
+    if (!s_has_active_cred || s_provision_requested) {
+      wifi_manager_run_provision_loop();
+      attempt = 0;
+      continue;
+    }
+
+    WifiCred cur;
+    bool has_cur = false;
+    memset(&cur, 0, sizeof(cur));
+    taskENTER_CRITICAL();
+    if (s_has_active_cred) {
+      cur = s_active_cred;
+      has_cur = true;
+    }
+    taskEXIT_CRITICAL();
+    if (!has_cur) {
+      continue;
+    }
+
+    cyw43_arch_enable_sta_mode();
+    result = cyw43_arch_wifi_connect_timeout_ms(
+        cur.ssid, cur.psk, auth_for_psk(cur.psk), kWifiConnectTimeoutMs);
     if (result == 0) {
+      printf("Wi-Fi 已连接：%s\n", cur.ssid);
+      secure_memzero(&cur, sizeof(cur));
       s_connected = true;
       system_state_set_wifi_status(true);
-      printf("Wi-Fi 已连接：%s\n", ssid);
       attempt = 0;
       wifi_manager_wait_while_connected();
       continue;
     }
 
+    secure_memzero(&cur, sizeof(cur));
     uint32_t delay_ms = wifi_manager_backoff_delay_ms(attempt);
     if (attempt < kWifiBackoffCount) {
       ++attempt;
@@ -173,6 +380,56 @@ int wifi_manager_get_rssi(void) {
     return (int)rssi;
   }
   return 0;
+}
+
+bool wifi_manager_request_connect(const char* ssid, const char* psk,
+                                  bool persist) {
+  if (ssid == NULL || ssid[0] == '\0') {
+    return false;
+  }
+  const size_t ssid_len = strlen(ssid);
+  if (ssid_len == 0u || ssid_len > kWifiCredSsidMax) {
+    return false;
+  }
+  const char* safe_psk = (psk != NULL) ? psk : "";
+  const size_t psk_len = strlen(safe_psk);
+  if (psk_len != 0u && (psk_len < 8u || psk_len > kWifiCredPskMax)) {
+    return false;
+  }
+
+  taskENTER_CRITICAL();
+  memset(&s_pending_cred, 0, sizeof(s_pending_cred));
+  memcpy(s_pending_cred.ssid, ssid, ssid_len);
+  memcpy(s_pending_cred.psk, safe_psk, psk_len);
+  s_pending_persist = persist;
+  s_has_pending_connect = true;
+  s_lockout_exit_requested = false;
+  taskEXIT_CRITICAL();
+  return true;
+}
+
+void wifi_manager_request_provision(void) {
+  taskENTER_CRITICAL();
+  s_provision_requested = true;
+  s_lockout_exit_requested = false;
+  taskEXIT_CRITICAL();
+}
+
+void wifi_manager_request_lockout_exit(void) {
+  taskENTER_CRITICAL();
+  s_lockout_exit_requested = true;
+  taskEXIT_CRITICAL();
+}
+
+bool wifi_manager_factory_reset(void) {
+  const WifiCredStorageResult rc = wifi_cred_store_erase();
+  taskENTER_CRITICAL();
+  secure_memzero(&s_active_cred, sizeof(s_active_cred));
+  s_has_active_cred = false;
+  s_provision_requested = true;
+  s_lockout_exit_requested = false;
+  taskEXIT_CRITICAL();
+  return rc == kWifiCredOk;
 }
 
 bool wifi_manager_start(void) {
@@ -198,10 +455,24 @@ bool wifi_manager_start(void) {
   return true;
 }
 
-#else /* PICO_ON_DEVICE */
+#else /* !(defined(PICO_ON_DEVICE) && PICO_ON_DEVICE) */
 
 int wifi_manager_get_rssi(void) { return 0; }
 
+bool wifi_manager_request_connect(const char* ssid, const char* psk,
+                                  bool persist) {
+  (void)ssid;
+  (void)psk;
+  (void)persist;
+  return false;
+}
+
+void wifi_manager_request_provision(void) {}
+
+void wifi_manager_request_lockout_exit(void) {}
+
+bool wifi_manager_factory_reset(void) { return false; }
+
 bool wifi_manager_start(void) { return false; }
 
-#endif /* PICO_ON_DEVICE */
+#endif /* defined(PICO_ON_DEVICE) && PICO_ON_DEVICE */

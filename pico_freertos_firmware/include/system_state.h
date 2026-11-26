@@ -59,6 +59,24 @@ typedef struct {
   bool valid;
 } WeatherData;
 
+/** @brief 配网引导页面子状态。 */
+typedef enum {
+  kProvisionIdle = 0,   /**< 未进入配网 */
+  kProvisionWaiting,    /**< 等待热点或 USB 接入 */
+  kProvisionConnecting, /**< 正在试连目标 Wi-Fi */
+  kProvisionFailed,     /**< 配对码错误或连接失败 */
+  kProvisionLockedOut,  /**< 连续输错 5 次已锁定 */
+} ProvisionUiState;
+
+/** @brief 配网引导界面所需的快照数据。 */
+typedef struct {
+  char ap_ssid[32];       /**< 热点名（如 "桌面伴侣-A1B2"） */
+  char otp[8];            /**< 6 位配对码（NUL 结尾） */
+  ProvisionUiState state; /**< 当前配网子状态 */
+  uint8_t wrong_attempts; /**< 连续输错配对码次数 */
+  char status_msg[48];    /**< 底部状态提示文案 */
+} ProvisionUiData;
+
 typedef struct {
   UiMode ui_mode;
   UiThemeId theme_id; /**< 当前主题，渲染层据此选择调色板。 */
@@ -80,6 +98,7 @@ typedef struct {
   /** ring_next：下一个写入槽位（0..kMetricHistorySlots-1）。 */
   uint8_t history_next;
   bool history_valid;
+  ProvisionUiData provision; /**< 配网引导页展示数据。 */
 } SystemSnapshot;
 
 void system_state_init(void);
@@ -91,6 +110,10 @@ void system_state_update_weather(const WeatherData* weather);
 void system_state_set_wifi_status(bool connected);
 /** @brief 写入当前主题；越界值夹紧到 kThemeSwiss，写入受锁保护。 */
 void system_state_set_theme(UiThemeId theme_id);
+/** @brief 写入配网展示数据并将界面切入 kUiModeProvision。 */
+void system_state_set_provision(const ProvisionUiData* provision);
+/** @brief 清空配网展示数据并按 pc_online 恢复仪表盘或时钟页。 */
+void system_state_exit_provision(void);
 void system_state_check_timeouts(uint32_t current_tick);
 void system_state_get_snapshot(SystemSnapshot* out_snapshot);
 
