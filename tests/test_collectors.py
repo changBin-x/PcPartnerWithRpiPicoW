@@ -1,5 +1,6 @@
 import math
 import subprocess
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -65,6 +66,17 @@ class CollectorTests(unittest.TestCase):
             sample,
             {"cpu": 43.3, "gpu": 73.0, "ram": 61.2, "rx": 1.0, "tx": 0.2},
         )
+        expected_kwargs = {
+            "capture_output": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 0.7,
+            "check": True,
+        }
+        if sys.platform.startswith("win"):
+            expected_kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NO_WINDOW", 0x08000000
+            )
         run.assert_called_with(
             [
                 "nvidia-smi",
@@ -73,13 +85,22 @@ class CollectorTests(unittest.TestCase):
                 "--query-gpu=utilization.gpu",
                 "--format=csv,noheader,nounits",
             ],
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=0.7,
-            check=True,
+            **expected_kwargs,
         )
         net_io_counters.assert_called_with(pernic=True)
+
+    @patch("pc_metrics.collectors.subprocess.run")
+    @patch("pc_metrics.collectors.sys.platform", "win32")
+    def test_windows_gpu_query_uses_create_no_window(self, run):
+        run.return_value = SimpleNamespace(stdout="55\n")
+        collector = MetricsCollector("Ethernet", monotonic=FakeClock(0.0))
+
+        self.assertEqual(collector._gpu_percent(), 55.0)
+        _args, kwargs = run.call_args
+        self.assertEqual(
+            kwargs.get("creationflags"),
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        )
 
     @patch("pc_metrics.collectors.subprocess.run")
     @patch("pc_metrics.collectors.psutil.net_io_counters")

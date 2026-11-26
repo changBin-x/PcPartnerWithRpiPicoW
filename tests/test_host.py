@@ -388,6 +388,19 @@ class InterfaceCandidateTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "无法读取有线网卡"):
                 host._get_interface_default_gateway("以太网")
 
+    def test_windows_gateway_query_uses_create_no_window(self):
+        with patch.object(host.sys, "platform", "win32"), patch.object(
+            host.subprocess, "run"
+        ) as run:
+            run.return_value = SimpleNamespace(stdout="192.168.1.1\n")
+            self.assertEqual(host._windows_default_gateway("以太网"), "192.168.1.1")
+
+        _args, kwargs = run.call_args
+        self.assertEqual(
+            kwargs.get("creationflags"),
+            getattr(host.subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        )
+
     def test_linux_route_table_yields_the_default_gateway(self):
         route = (
             "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\t"

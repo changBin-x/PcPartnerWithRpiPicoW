@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from typing import Any
@@ -21,6 +22,23 @@ DROP_REASON_INTERFACE_MISSING = "网卡未找到"
 
 class InterfaceNotFoundError(ValueError):
     """The configured Ethernet interface is absent from psutil counters."""
+
+
+def _create_no_window_kwargs() -> dict[str, int]:
+    """Return ``subprocess`` keyword arguments that suppress a console window.
+
+    Windows 上每次启动 ``nvidia-smi`` 都会分配一个新的控制台；当主机采集脚本
+    由无窗口的启动器或计划任务拉起时，这次分配会表现为屏幕上闪一下黑框。
+    ``CREATE_NO_WINDOW`` 让子进程不创建控制台窗口。其它平台没有这个标志，
+    返回空字典，保持调用参数与改造前完全一致。
+
+    Returns:
+        非 Windows 平台返回 ``{}``；Windows 上返回
+        ``{"creationflags": <CREATE_NO_WINDOW 值>}``。
+    """
+    if sys.platform.startswith("win"):
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
 
 
 def bytes_delta_to_mb_s(delta_bytes: int, elapsed_seconds: float) -> float | None:
@@ -159,6 +177,7 @@ class MetricsCollector:
                 errors="replace",
                 timeout=0.7,
                 check=True,
+                **_create_no_window_kwargs(),
             )
         except (OSError, ValueError, subprocess.SubprocessError):
             return self._record_gpu_failure(now)

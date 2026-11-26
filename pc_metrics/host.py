@@ -31,6 +31,23 @@ def _backoff_delay(failure_count: int) -> float:
     return BACKOFF_SECONDS[index]
 
 
+def _create_no_window_kwargs() -> dict[str, int]:
+    """Return ``subprocess`` keyword arguments that suppress a console window.
+
+    Windows 上 ``powershell.exe`` 会分配一个新的控制台；当主机采集脚本由无窗口
+    的启动器或计划任务拉起时，这次分配会表现为屏幕上闪一下黑框。
+    ``CREATE_NO_WINDOW`` 让子进程不创建控制台窗口。其它平台没有这个标志，
+    返回空字典，保持调用参数与改造前完全一致。
+
+    Returns:
+        非 Windows 平台返回 ``{}``；Windows 上返回
+        ``{"creationflags": <CREATE_NO_WINDOW 值>}``。
+    """
+    if sys.platform.startswith("win"):
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
 class _FailureReporter:
     """Print a failure once, then only every tenth repeat of the same reason."""
 
@@ -156,6 +173,7 @@ def _windows_default_gateway(interface_name: str) -> str | None:
             timeout=3.0,
             check=True,
             env=environment,
+            **_create_no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(

@@ -117,6 +117,22 @@ def shorten_gpu_name(raw: str) -> str:
     return sanitize_label(text) or DEFAULT_GPU_LABEL
 
 
+def _create_no_window_kwargs() -> dict[str, int]:
+    """Return ``subprocess`` keyword arguments that suppress a console window.
+
+    Windows 上 ``powershell.exe`` 与 ``nvidia-smi`` 都会各自分配一个控制台，
+    无窗口启动时表现为黑框闪烁。``CREATE_NO_WINDOW`` 让子进程不创建控制台
+    窗口。其它平台没有这个标志，返回空字典，调用参数保持原样。
+
+    Returns:
+        非 Windows 平台返回 ``{}``；Windows 上返回
+        ``{"creationflags": <CREATE_NO_WINDOW 值>}``。
+    """
+    if sys.platform.startswith("win"):
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
 def _read_text_file(path: str) -> str:
     """Read a small text file and strip NULs / surrounding whitespace."""
     with open(path, "rb") as handle:
@@ -162,6 +178,7 @@ def _windows_cpu_raw() -> str:
             errors="replace",
             timeout=2.0,
             check=True,
+            **_create_no_window_kwargs(),
         )
         name = result.stdout.strip()
         if name:
@@ -242,6 +259,7 @@ def detect_gpu_label(
                 errors="replace",
                 timeout=0.7,
                 check=True,
+                **_create_no_window_kwargs(),
             )
             lines = result.stdout.splitlines()
             return lines[0].strip() if lines else ""

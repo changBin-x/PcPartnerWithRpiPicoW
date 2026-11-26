@@ -1,6 +1,9 @@
 """Unit tests for host identity label detection and sanitizing."""
 
+import subprocess
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from pc_metrics.labels import (
     DEFAULT_CPU_LABEL,
@@ -120,6 +123,24 @@ class LabelHelperTests(unittest.TestCase):
             ram_detector=lambda: "16G",
         )
         self.assertEqual(labels["cpu_label"], "Orin NX")
+
+    def test_windows_cpu_and_gpu_queries_use_create_no_window(self):
+        expected = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        with patch("pc_metrics.labels.sys.platform", "win32"), patch(
+            "pc_metrics.labels.subprocess.run"
+        ) as run:
+            run.return_value = SimpleNamespace(
+                stdout="Intel(R) Core(TM) i7-13700K\n"
+            )
+            self.assertEqual(detect_cpu_label(), "i7-13700K")
+            _args, kwargs = run.call_args
+            self.assertEqual(kwargs.get("creationflags"), expected)
+
+            run.reset_mock()
+            run.return_value = SimpleNamespace(stdout="NVIDIA GeForce RTX 3060\n")
+            self.assertEqual(detect_gpu_label(), "RTX 3060")
+            _args, kwargs = run.call_args
+            self.assertEqual(kwargs.get("creationflags"), expected)
 
 
 if __name__ == "__main__":
