@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>电脑桌面伴侣</title>
+<link rel="stylesheet" href="styles.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<div id="app">
+  <header class="titlebar">
+    <span class="logo" aria-hidden="true">▣</span>
+    <span class="app-name">电脑桌面伴侣</span>
+    <span class="app-ver">v1.0.0</span>
+    <span class="devbadge" id="devBadge">● 正在连接后台</span>
+    <span class="spacer"></span>
+    <button class="winbtn close" id="btnClose" type="button" title="关闭窗口（缩回托盘继续运行）">✕</button>
+  </header>
+
+  <div class="body">
+    <nav class="rail" aria-label="主导航">
+      <button class="railbutton active" type="button" data-view="dash">
+        <span class="ic">◌</span><span class="lbl">监控台</span>
+      </button>
+      <button class="railbutton" type="button" data-view="device">
+        <span class="ic">▣</span><span class="lbl">我的屏幕</span>
+      </button>
+      <button class="railbutton" type="button" data-view="settings">
+        <span class="ic">⚙</span><span class="lbl">设置</span>
+      </button>
+      <button class="railbutton" type="button" data-view="diag">
+        <span class="ic">✚</span><span class="lbl">诊断</span>
+      </button>
+      <button class="railbutton" type="button" id="railWizard">
+        <span class="ic">✦</span><span class="lbl">运行向导</span>
+      </button>
+      <div class="rfoot">UDP 8765 · 1Hz<br><span class="k">th-</span>sync <span id="railTh">Swiss</span><br><span class="k">@</span>pico-w</div>
+    </nav>
+
+    <main class="main">
+      <div class="statusbar">
+        <span class="sb-item"><span class="lb" id="sbLamp"></span><span id="sbState">正在连接后台服务…</span></span>
+        <span class="sb-item sent-item">已发送 <span id="sbSent" class="sb-strong">0</span> 条</span>
+        <span class="sb-item">序号 <span id="sbSeq" class="sb-strong">0</span></span>
+        <span class="spacer"></span>
+        <button id="hdrPause" class="pillbtn" type="button">暂停监控</button>
+      </div>
+
+      <div class="content">
+        <section class="view active" id="v-dash" aria-label="监控台">
+          <div class="mrow">
+            <div class="metcard glow">
+              <div class="mtag"><span>监控推送</span><span class="mtag-sub" id="mRunTag">连接中</span></div>
+              <div class="mval" id="mRun">--</div>
+              <div class="spark"><canvas id="skRate" height="28"></canvas></div>
+            </div>
+            <div class="metcard">
+              <div class="mtag"><span>已发送</span><span class="mtag-sub">UDP 包</span></div>
+              <div class="mval" id="mSent">0</div>
+              <div class="spark"><canvas id="skSeq" height="28"></canvas></div>
+            </div>
+            <div class="metcard">
+              <div class="mtag"><span>设备信号</span><span class="mtag-sub">dBm</span></div>
+              <div class="mval" id="mRssi">--</div>
+              <div class="spark"><canvas id="skSignal" height="28"></canvas></div>
+            </div>
+            <div class="metcard">
+              <div class="mtag"><span>天气温度</span><span class="mtag-sub">当前城市</span></div>
+              <div class="mval" id="mTemp">--</div>
+              <div class="spark"><canvas id="skTemp" height="28"></canvas></div>
+            </div>
+          </div>
+
+          <div class="grid" style="grid-template-columns:1.25fr 1fr;margin-top:14px">
+            <div class="card">
+              <h3 class="ct">屏幕实况<span class="sub" id="dashThName">主题 · 瑞士大字阶</span></h3>
+              <div style="display:flex;gap:18px;align-items:center">
+                <div style="width:112px;flex-shrink:0">
+                  <div style="border:1px solid #25395f;border-radius:8px;background:#000;padding:4px">
+                    <canvas id="dashCanvas" width="128" height="160" style="width:100%;image-rendering:pixelated;border-radius:3px"></canvas>
+                  </div>
+                </div>
+                <div style="flex:1;min-width:0">
+                  <div class="kv"><span class="k">设备状态</span><span class="v" id="dashHb">等待心跳</span></div>
+                  <div class="kv"><span class="k">天气</span><span class="v g" id="dashWx">正在获取…</span></div>
+                  <div class="kv"><span class="k">活动网卡</span><span class="v" id="dashNic">--</span></div>
+                  <div class="kv"><span class="k">更新时间</span><span class="v" id="dashUpdated">--</span></div>
+                  <button class="btn ghost sm" style="margin-top:12px" type="button" data-goto="device">在「我的屏幕」中管理 →</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h3 class="ct">发送链路</h3>
+              <div class="kv"><span class="k">本地 IP</span><span class="v" id="dashIp">--</span></div>
+              <div class="kv"><span class="k">广播地址</span><span class="v" id="dashBcast">--</span></div>
+              <div class="kv"><span class="k">最近错误</span><span class="v g" id="dashErr">无</span></div>
+              <div class="stack" style="margin-top:14px">
+                <button class="btn primary" type="button" id="qaTheme">换一套屏幕主题</button>
+                <button class="btn ghost" type="button" id="qaPause">暂停监控（屏幕切到时钟）</button>
+                <button class="btn ghost" type="button" data-goto="diag">屏幕不亮了？一键诊断</button>
+                <button class="btn ghost" type="button" data-goto="settings">开机自启动与城市设置</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="view" id="v-device" aria-label="我的屏幕">
+          <div class="grid" style="grid-template-columns:340px 1fr;align-items:start">
+            <div class="device-shell">
+              <div class="shell-head"><span>PICO-W · 128×160</span><span class="r565" id="shAccent">accent #07f9</span></div>
+              <div class="bezel"><canvas id="devCanvas" width="128" height="160"></canvas></div>
+              <div class="shell-foot">
+                <span class="tname" id="shTheme">主题 瑞士大字阶</span>
+                <span class="syncpill" id="syncPill">等待设备</span>
+              </div>
+            </div>
+
+            <div class="stack">
+              <div class="card">
+                <h3 class="ct">屏幕主题<span class="sub">选好立即生效，屏幕会记住</span></h3>
+                <div class="tgrid" id="themeGrid"></div>
+              </div>
+
+              <div class="grid" style="grid-template-columns:1fr 1fr">
+                <div class="card">
+                  <h3 class="ct">页面预览</h3>
+                  <div class="seg" id="pageSeg">
+                    <button type="button" data-page="dash" class="on">仪表页</button>
+                    <button type="button" data-page="clock">时钟页</button>
+                  </div>
+                  <p class="hintline" style="margin-top:12px">平时显示电脑数据；电脑停止发送 3 秒后，屏幕自动改显时钟，恢复后自动切回。点「暂停监控」可以看到切换。</p>
+                </div>
+
+                <div class="card">
+                  <h3 class="ct">设备信息<span class="sub" id="dvLast">尚未连接</span></h3>
+                  <div class="kv"><span class="k">在线状态</span><span class="v" id="dvState">等待心跳</span></div>
+                  <div class="kv"><span class="k">工作模式</span><span class="v" id="dvMode">--</span></div>
+                  <div class="kv"><span class="k">信号强度</span><span class="v" id="dvRssi">--</span></div>
+                  <div class="kv"><span class="k">固件版本</span><span class="v" id="dvFw">--</span></div>
+                  <div class="kv"><span class="k">IP 地址</span><span class="v" id="dvIp">--</span></div>
+                  <div class="stack" style="margin-top:12px">
+                    <button class="btn ghost sm" type="button" id="btnProbe">重新探测设备</button>
+                    <button class="btn ghost sm" type="button" id="btnReWifi">更换 Wi-Fi</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="view" id="v-settings" aria-label="设置">
+          <div class="grid" style="grid-template-columns:1fr 1fr;align-items:start">
+            <div class="stack">
+              <div class="card">
+                <h3 class="ct">启动</h3>
+                <div class="srow">
+                  <div class="sl">开机自动启动<div class="sd">开机就在后台运行，屏幕自动亮起，不弹窗口；随时可关</div></div>
+                  <div class="sright">
+                    <div class="switch" id="swAutostart" role="switch" aria-checked="false" tabindex="0"></div>
+                  </div>
+                </div>
+                <div class="srow">
+                  <div class="sl">关闭窗口时<div class="sd">最小化到托盘继续运行；退出请用设置页底部按钮</div></div>
+                  <div class="sright"><span class="hintline">默认行为</span></div>
+                </div>
+              </div>
+
+              <div class="card">
+                <h3 class="ct">数据</h3>
+                <div class="srow">
+                  <div class="sl">屏幕刷新间隔</div>
+                  <div class="sright">
+                    <div class="seg" id="segRefresh">
+                      <button type="button" data-refresh="0.5">0.5 秒</button>
+                      <button type="button" data-refresh="1">1 秒</button>
+                      <button type="button" data-refresh="2">2 秒</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="srow">
+                  <div class="sl">天气刷新周期<div class="sd">天气由电脑取好再推给屏幕，屏幕本身不消耗流量</div></div>
+                  <div class="sright">
+                    <div class="seg" id="segWx">
+                      <button type="button" data-wx="15">15 分</button>
+                      <button type="button" data-wx="30">30 分</button>
+                      <button type="button" data-wx="60">60 分</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <h3 class="ct">网络</h3>
+                <div class="srow">
+                  <div class="sl">有线网卡<div class="sd">自动选择有默认网关的网卡；也可手动指定名称</div></div>
+                  <div class="sright">
+                    <select class="sel" id="nicSelect" style="min-width:150px">
+                      <option value="auto">自动选择</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="srow">
+                  <div class="sl">天气数据源<div class="sd">Open-Meteo 免费接口，不需要申请 Key</div></div>
+                  <div class="sright"><span class="hintline" id="wxState">等待首次刷新</span></div>
+                </div>
+                <div style="margin-top:12px">
+                  <button class="btn ghost sm" type="button" id="btnTestWeather">立即测试天气</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="stack">
+              <div class="card">
+                <h3 class="ct">城市<span class="sub">内置全国城市，不用联网</span></h3>
+                <div style="display:flex;gap:10px;margin-bottom:8px">
+                  <select class="sel" id="cityProv" style="flex:1"></select>
+                  <select class="sel" id="cityCity" style="flex:1"></select>
+                </div>
+                <div class="formmsg ok" id="cityMsg"></div>
+                <p class="hintline" style="margin-top:8px">切换城市后立即保存，天气会按新的城市刷新。</p>
+              </div>
+
+              <div class="card">
+                <h3 class="ct">关于</h3>
+                <div class="kv"><span class="k">软件版本</span><span class="v">电脑桌面伴侣 v1.0.0</span></div>
+                <div class="kv"><span class="k">屏幕协议</span><span class="v">UDP · 局域网明文</span></div>
+                <div class="kv"><span class="k">数据来源</span><span class="v">本机采集 · Open-Meteo</span></div>
+                <div class="stack" style="margin-top:14px">
+                  <button class="btn danger sm" type="button" id="btnQuit">退出程序</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="view" id="v-diag" aria-label="诊断">
+          <div class="diaghead">
+            <div>
+              <div class="dtitle">设备体检</div>
+              <div class="dsub">检查设备在线、网络可达与天气源连通，每项都会给出可执行的处理办法</div>
+            </div>
+            <button class="btn primary" type="button" id="btnDiag">一键体检</button>
+          </div>
+
+          <div class="grid" style="grid-template-columns:1fr 1fr;align-items:start">
+            <div id="diagList">
+              <div class="diagrow">
+                <div class="dico">--</div>
+                <div class="dmain"><div class="dt">尚未体检</div><div class="dd">点击右上角「一键体检」开始检查</div></div>
+                <span class="dst">—</span>
+              </div>
+            </div>
+
+            <div class="card">
+              <h3 class="ct">诊断日志<span class="sub">可直接发给维护者</span></h3>
+              <div class="dl" id="diagLog"><div><span class="t">[--:--:--]</span> 等待体检…</div></div>
+              <button class="btn ghost sm" style="margin-top:12px" type="button" id="btnCopy">复制诊断信息</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div id="wizard" role="dialog" aria-modal="true" aria-labelledby="wTitle">
+    <div class="wbox">
+      <div class="whead">
+        <div class="wtitle" id="wTitle">设备配置向导</div>
+        <button class="winbtn" type="button" id="wClose" title="关闭向导">✕</button>
+      </div>
+      <div class="wsteps">
+        <button class="wstep on" type="button" data-ws="1"><span class="n">1</span><span class="lbl">连接设备</span></button>
+        <button class="wstep" type="button" data-ws="2"><span class="n">2</span><span class="lbl">配置 Wi-Fi</span></button>
+        <button class="wstep" type="button" data-ws="3"><span class="n">3</span><span class="lbl">选择城市</span></button>
+        <button class="wstep" type="button" data-ws="4"><span class="n">4</span><span class="lbl">主题与自启</span></button>
+      </div>
+      <div class="wbody" id="wBody"></div>
+      <div class="wfoot">
+        <span class="hint" id="wHint"></span>
+        <button class="btn ghost" type="button" id="wSkip" style="display:none">跳过向导</button>
+        <button class="btn primary" type="button" id="wNext" disabled>下一步</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toasts" aria-live="polite"></div>
+</body>
+</html>
