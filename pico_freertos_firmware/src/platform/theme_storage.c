@@ -17,14 +17,12 @@
 #include "task.h"
 
 #include "theme_config.h"
+#include "wifi_cred_store.h"
 
 /** @brief 配置扇区在 Flash 内的偏移（Sector 511）。 */
 #define kThemeFlashOffset 0x1FF000u
 
-/** @brief 持久化区起始偏移（Sector 510 Wi-Fi 凭据，位于 Sector 511 之前）。 */
-#define kPersistentFlashStartOffset 0x1FE000u
-
-_Static_assert(kPersistentFlashStartOffset <= kThemeFlashOffset,
+_Static_assert(kWifiCredFlashOffset <= kThemeFlashOffset,
                "持久化区起始偏移不得晚于主题扇区");
 
 /** @brief 进入握手前要求的最小空闲堆字节数。 */
@@ -66,7 +64,7 @@ extern char __flash_binary_end;
  * 扇区前最后一个可用字节是 0x101FDFFF，故等于视为合法。 */
 static void theme_storage_assert_no_overlap(void) {
   const uintptr_t image_end = (uintptr_t)&__flash_binary_end;
-  if (image_end > (uintptr_t)(XIP_BASE + kPersistentFlashStartOffset)) {
+  if (image_end > (uintptr_t)(XIP_BASE + kWifiCredFlashOffset)) {
     panic("镜像侵占持久化配置扇区");
   }
 }

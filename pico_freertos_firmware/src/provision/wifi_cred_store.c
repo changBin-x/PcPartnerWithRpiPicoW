@@ -9,17 +9,18 @@
 #include <stdint.h>
 #include <string.h>
 
-#ifdef PICO_ON_DEVICE
+#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
 #include <stdio.h>
 
 #include "FreeRTOS.h"
 #include "hardware/flash.h"
 #include "pico/flash.h"
 #include "pico/stdlib.h"
+#include "semphr.h"
 #include "task.h"
 
 #include "render_window.h"
-#endif /* PICO_ON_DEVICE */
+#endif /* defined(PICO_ON_DEVICE) && PICO_ON_DEVICE */
 
 /** @brief 256 字节落盘布局（小端字节序），编译期锁死偏移与总长。 */
 typedef struct {
@@ -48,6 +49,14 @@ _Static_assert(offsetof(PersistentWifiCred, crc32) == 252u, "crc32 偏移变更"
 
 /** @brief IEEE 802.3 CRC-32 反转多项式。 */
 #define kWifiCredCrc32Poly 0xEDB88320u
+
+/** @brief 通过 volatile 逐字节清零敏感缓冲，防止死存储消除（CWE-14）。 */
+static void secure_memzero(void* ptr, size_t len) {
+  volatile uint8_t* bytes = (volatile uint8_t*)ptr;
+  for (size_t i = 0u; i < len; ++i) {
+    bytes[i] = 0u;
+  }
+}
 
 /** @brief 写入小端 32 位无符号整数。 */
 static void put_u32_le(uint8_t* buf, size_t offset, uint32_t value) {
@@ -202,10 +211,11 @@ bool wifi_cred_parse(const uint8_t* page, size_t size, WifiCred* out_cred) {
   parsed.psk[psk_len] = '\0';
 
   *out_cred = parsed;
+  secure_memzero(&parsed, sizeof(parsed));
   return true;
 }
 
-#ifdef PICO_ON_DEVICE
+#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
 
 /** @brief 进入 flash_safe_execute 前要求的最小空闲堆字节数。 */
 #define kWifiCredMinFreeHeapBytes 1536u
@@ -230,6 +240,22 @@ _Static_assert((kWifiCredFlashOffset % FLASH_SECTOR_SIZE) == 0u,
 
 /* 回调是否真的执行过；区分 enter 超时与 exit 超时，每次调用前先清零。 */
 static volatile bool s_callback_ran;
+
+/* 静态互斥量：跨任务串行化 save/erase，保护 s_flash_page 与扇区擦写流程。 */
+static StaticSemaphore_t s_store_mutex_buf;
+static SemaphoreHandle_t s_store_mutex = NULL;
+
+/** @brief 惰性创建静态互斥量，双核 SMP 下经临界区避免竞态初始化。 */
+static SemaphoreHandle_t wifi_cred_store_mutex(void) {
+  if (s_store_mutex == NULL) {
+    taskENTER_CRITICAL();
+    if (s_store_mutex == NULL) {
+      s_store_mutex = xSemaphoreCreateMutexStatic(&s_store_mutex_buf);
+    }
+    taskEXIT_CRITICAL();
+  }
+  return s_store_mutex;
+}
 
 /**
  * @brief 等待渲染窗口空闲，避免 Flash 擦写打断 Core 1 SPI 切片刷屏。
@@ -263,23 +289,24 @@ static void __not_in_flash_func(wifi_cred_flash_erase)(void* param) {
   flash_range_erase(kWifiCredFlashOffset, FLASH_SECTOR_SIZE);
 }
 
-/** @brief 回读 Sector 510 并比对是否与期望凭据完全一致。 */
+/** @brief 回读 Sector 510 并比对是否与期望凭据完全一致，随即清零临时副本。 */
 static bool wifi_cred_read_back_matches(const WifiCred* expected) {
   WifiCred readback;
   if (!wifi_cred_store_load(&readback)) {
     return false;
   }
-  return strcmp(readback.ssid, expected->ssid) == 0 &&
-         strcmp(readback.psk, expected->psk) == 0;
+  const bool match = strcmp(readback.ssid, expected->ssid) == 0 &&
+                     strcmp(readback.psk, expected->psk) == 0;
+  secure_memzero(&readback, sizeof(readback));
+  return match;
 }
 
-/** @brief 回读 Sector 510 首页确认所有字节已擦成 0xFF。 */
+/** @brief 直接从 XIP 回读 Sector 510 首页，确认所有字节已擦成 0xFF。 */
 static bool wifi_cred_page_is_erased(void) {
-  uint8_t page[kWifiCredPageSize];
-  memcpy(page, (const void*)(uintptr_t)(XIP_BASE + kWifiCredFlashOffset),
-         sizeof(page));
-  for (size_t i = 0u; i < sizeof(page); ++i) {
-    if (page[i] != 0xFFu) {
+  const volatile uint8_t* xip_page =
+      (const volatile uint8_t*)(uintptr_t)(XIP_BASE + kWifiCredFlashOffset);
+  for (size_t i = 0u; i < (size_t)kWifiCredPageSize; ++i) {
+    if (xip_page[i] != 0xFFu) {
       return false;
     }
   }
@@ -290,18 +317,13 @@ bool wifi_cred_store_load(WifiCred* out_cred) {
   if (out_cred == NULL) {
     return false;
   }
-  uint8_t page[kWifiCredPageSize];
-  memcpy(page, (const void*)(uintptr_t)(XIP_BASE + kWifiCredFlashOffset),
-         sizeof(page));
-  const bool ok = wifi_cred_parse(page, sizeof(page), out_cred);
-  memset(page, 0, sizeof(page));
-  return ok;
+  const uint8_t* xip_page =
+      (const uint8_t*)(uintptr_t)(XIP_BASE + kWifiCredFlashOffset);
+  return wifi_cred_parse(xip_page, kWifiCredPageSize, out_cred);
 }
 
-WifiCredStorageResult wifi_cred_store_save(const WifiCred* cred) {
-  if (!wifi_cred_validate(cred, NULL, NULL)) {
-    return kWifiCredErrInvalidArg;
-  }
+/** @brief 持锁状态下执行凭据落盘与回读校验。 */
+static WifiCredStorageResult wifi_cred_store_save_locked(const WifiCred* cred) {
   if (xPortGetFreeHeapSize() < kWifiCredMinFreeHeapBytes) {
     return kWifiCredErrNoHeap;
   }
@@ -315,7 +337,7 @@ WifiCredStorageResult wifi_cred_store_save(const WifiCred* cred) {
   s_callback_ran = false;
   const int rc = flash_safe_execute(wifi_cred_flash_program, NULL,
                                     kWifiCredFlashTimeoutMs);
-  memset(s_flash_page, 0, sizeof(s_flash_page));
+  secure_memzero(s_flash_page, sizeof(s_flash_page));
 
   WifiCredStorageResult result;
   if (rc == PICO_OK) {
@@ -337,7 +359,8 @@ WifiCredStorageResult wifi_cred_store_save(const WifiCred* cred) {
   return result;
 }
 
-WifiCredStorageResult wifi_cred_store_erase(void) {
+/** @brief 持锁状态下执行 Sector 510 擦除与回读确认。 */
+static WifiCredStorageResult wifi_cred_store_erase_locked(void) {
   if (xPortGetFreeHeapSize() < kWifiCredMinFreeHeapBytes) {
     return kWifiCredErrNoHeap;
   }
@@ -368,7 +391,26 @@ WifiCredStorageResult wifi_cred_store_erase(void) {
   return result;
 }
 
-#else /* PICO_ON_DEVICE */
+WifiCredStorageResult wifi_cred_store_save(const WifiCred* cred) {
+  if (!wifi_cred_validate(cred, NULL, NULL)) {
+    return kWifiCredErrInvalidArg;
+  }
+  SemaphoreHandle_t mutex = wifi_cred_store_mutex();
+  (void)xSemaphoreTake(mutex, portMAX_DELAY);
+  const WifiCredStorageResult result = wifi_cred_store_save_locked(cred);
+  (void)xSemaphoreGive(mutex);
+  return result;
+}
+
+WifiCredStorageResult wifi_cred_store_erase(void) {
+  SemaphoreHandle_t mutex = wifi_cred_store_mutex();
+  (void)xSemaphoreTake(mutex, portMAX_DELAY);
+  const WifiCredStorageResult result = wifi_cred_store_erase_locked();
+  (void)xSemaphoreGive(mutex);
+  return result;
+}
+
+#else /* !(defined(PICO_ON_DEVICE) && PICO_ON_DEVICE) */
 
 bool wifi_cred_store_load(WifiCred* out_cred) {
   (void)out_cred;
@@ -382,4 +424,4 @@ WifiCredStorageResult wifi_cred_store_save(const WifiCred* cred) {
 
 WifiCredStorageResult wifi_cred_store_erase(void) { return kWifiCredErrVerify; }
 
-#endif /* PICO_ON_DEVICE */
+#endif /* defined(PICO_ON_DEVICE) && PICO_ON_DEVICE */

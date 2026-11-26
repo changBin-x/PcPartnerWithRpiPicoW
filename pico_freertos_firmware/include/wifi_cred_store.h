@@ -75,8 +75,9 @@ bool wifi_cred_store_load(WifiCred* out_cred);
 /**
  * @brief 将 Wi-Fi 凭据同步写入 Sector 510 并回读校验。
  *
- * 设备端先校验入参与剩余堆、等待刷屏空闲窗口（最长 200 ms），再经
- * flash_safe_execute() 擦除并烧录页，最后回读比对；宿主机桩返回
+ * 设备端内部经静态 FreeRTOS 互斥量串行化 save/erase（线程安全，多任务可并发
+ * 调用），依次校验入参与剩余堆、等待刷屏空闲窗口（最长 200 ms）、经
+ * flash_safe_execute() 擦除并烧录页、清零暂存缓冲并回读比对；宿主机桩返回
  * kWifiCredErrVerify。
  *
  * @param cred 待持久化凭据。
@@ -87,6 +88,7 @@ WifiCredStorageResult wifi_cred_store_save(const WifiCred* cred);
 /**
  * @brief 擦除 Sector 510 已保存的 Wi-Fi 凭据并回读确认空白。
  *
+ * 设备端内部与 wifi_cred_store_save() 共用静态互斥量串行化（线程安全）；
  * 宿主机桩返回 kWifiCredErrVerify。
  *
  * @return WifiCredStorageResult 结果码。

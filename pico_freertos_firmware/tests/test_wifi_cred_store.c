@@ -20,8 +20,15 @@ enum {
   kOffsetPskLen = 7,
   kOffsetSsid = 8,
   kOffsetPsk = 41,
+  kOffsetReserved = 105,
   kOffsetCrc32 = 252,
 };
+
+/** @brief 读取小端 32 位整数，用于校验落盘字节序与黄金 CRC。 */
+static uint32_t read_u32_le(const uint8_t* buf, size_t offset) {
+  return (uint32_t)buf[offset + 0] | ((uint32_t)buf[offset + 1] << 8) |
+         ((uint32_t)buf[offset + 2] << 16) | ((uint32_t)buf[offset + 3] << 24);
+}
 
 /** @brief 写入小端 32 位整数，用于构造畸形测试页。 */
 static void write_u32_le(uint8_t* buf, size_t offset, uint32_t value) {
@@ -274,6 +281,93 @@ static void test_host_stubs(void) {
   assert(wifi_cred_store_erase() != kWifiCredOk);
 }
 
+static void test_wire_layout_and_golden_crc(void) {
+  uint8_t page[kWifiCredPageSize];
+
+  /* 预先填满脏字节，验证打包后整页字段与保留区全部确定性覆盖。 */
+  memset(page, 0xCC, sizeof(page));
+  pack_baseline(page);
+
+  /* 小端魔数 "WFIC" 与固定头部字节。 */
+  assert(page[0] == 'W');
+  assert(page[1] == 'F');
+  assert(page[2] == 'I');
+  assert(page[3] == 'C');
+  assert(read_u32_le(page, kOffsetMagic) == (uint32_t)kWifiCredMagic);
+  assert(page[kOffsetVersion] == (uint8_t)kWifiCredVersion);
+  assert(page[kOffsetFlags] == 0u);
+  assert(page[kOffsetSsidLen] == 9u);
+  assert(page[kOffsetPskLen] == 14u);
+  assert(memcmp(page + kOffsetSsid, "Home-2.4G\0", 10u) == 0);
+  assert(memcmp(page + kOffsetPsk, "supersecret123\0", 15u) == 0);
+
+  /* reserved[147]（偏移 105..251）必须全为 0。 */
+  for (size_t i = kOffsetReserved; i < kOffsetCrc32; ++i) {
+    assert(page[i] == 0u);
+  }
+
+  /* 由独立工具 Python zlib.crc32 预计算的 IEEE 802.3 黄金 CRC-32 值。 */
+  assert(read_u32_le(page, kOffsetCrc32) == 0x40834761u);
+}
+
+static void test_additional_edges(void) {
+  uint8_t page[kWifiCredPageSize];
+  WifiCred cred;
+  WifiCred parsed;
+
+  /* 1. 输入结构体 NUL 之后的脏字节不得泄露到打包页中。 */
+  memset(&cred, 0xDD, sizeof(cred));
+  strcpy(cred.ssid, "Clean");
+  strcpy(cred.psk, "Pass");
+  memset(page, 0xEE, sizeof(page));
+  assert(wifi_cred_pack(&cred, page, sizeof(page)));
+  for (size_t i = kOffsetSsid + 5u; i < kOffsetPsk; ++i) {
+    assert(page[i] == 0u);
+  }
+  for (size_t i = kOffsetPsk + 4u; i < kOffsetCrc32; ++i) {
+    assert(page[i] == 0u);
+  }
+
+  /* 2. 最小合法长度 ssid_len == 1。 */
+  memset(&cred, 0, sizeof(cred));
+  strcpy(cred.ssid, "A");
+  cred.psk[0] = '\0';
+  assert(wifi_cred_pack(&cred, page, sizeof(page)));
+  assert(wifi_cred_parse(page, sizeof(page), &parsed));
+  assert(strcmp(parsed.ssid, "A") == 0);
+  assert(strcmp(parsed.psk, "") == 0);
+
+  /* 3. 开放网络（psk_len == 0）若 page[kOffsetPsk] 非 NUL 必须拒收。 */
+  page[kOffsetPsk] = 'Z';
+  refresh_crc(page);
+  assert_parse_rejects_untouched(page, sizeof(page));
+
+  /* 4. 超大缓冲区（> 256 B）打包时不得越过第 256 字节写脏尾随内存。 */
+  uint8_t oversized[kWifiCredPageSize + 16u];
+  memset(oversized, 0xA5, sizeof(oversized));
+  memset(&cred, 0, sizeof(cred));
+  strcpy(cred.ssid, "Oversized");
+  strcpy(cred.psk, "12345678");
+  assert(wifi_cred_pack(&cred, oversized, sizeof(oversized)));
+  for (size_t i = kWifiCredPageSize; i < sizeof(oversized); ++i) {
+    assert(oversized[i] == 0xA5u);
+  }
+  assert(wifi_cred_parse(oversized, sizeof(oversized), &parsed));
+  assert(strcmp(parsed.ssid, "Oversized") == 0);
+  assert(strcmp(parsed.psk, "12345678") == 0);
+
+  /* 5. 非 ASCII UTF-8（字节值 >= 0x80）SSID 与 PSK 无损往返。 */
+  const char utf8_ssid[] = "\xE5\xAE\xB6-WiFi";
+  const char utf8_psk[] = "\xE5\xAF\x86\xE7\xA0\x81-987654";
+  memset(&cred, 0, sizeof(cred));
+  strcpy(cred.ssid, utf8_ssid);
+  strcpy(cred.psk, utf8_psk);
+  assert(wifi_cred_pack(&cred, page, sizeof(page)));
+  assert(wifi_cred_parse(page, sizeof(page), &parsed));
+  assert(strcmp(parsed.ssid, utf8_ssid) == 0);
+  assert(strcmp(parsed.psk, utf8_psk) == 0);
+}
+
 int main(void) {
   test_erased_and_zero_pages_rejected();
   test_valid_wpa2_and_open_roundtrip();
@@ -282,6 +376,8 @@ int main(void) {
   test_invalid_lengths_and_nul();
   test_buffer_sizes_null_and_pack_rejection();
   test_host_stubs();
+  test_wire_layout_and_golden_crc();
+  test_additional_edges();
 
   printf("PASS: wifi_cred_store 全部测试通过\n");
   return 0;
