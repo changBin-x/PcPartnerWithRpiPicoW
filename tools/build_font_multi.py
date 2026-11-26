@@ -14,7 +14,8 @@ All glyph bitmaps are 4bpp coverage, high nibble first, packed row-major.
     python3 tools/build_font_multi.py \
         --cjk-font /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc \
         --ascii-font /usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf \
-        --output pico_freertos_firmware/assets/font_cn.bin
+        --output pico_freertos_firmware/assets/font_cn.bin \
+        --charset-out companion/data/font_charset.txt
 
 CJK 走 TTC 的第 3 个字面（Noto Sans CJK SC Regular）；ASCII 用等宽 Noto
 Sans Mono，其 advance 恰好 0.6 em，与下方 ascii_advance() 的取整一致。

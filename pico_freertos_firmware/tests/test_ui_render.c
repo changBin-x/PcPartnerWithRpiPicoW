@@ -324,6 +324,10 @@ static void test_provision_screen_renders(void) {
   CHECK(ui_render_draw_frame(&backend, &snap));
   CHECK(count_ink(0, 0, kDisplayWidth, kDisplayHeight, palette->bg) > 300);
 
+  /* 热点名卡片 (4,33,120,26) 内部必须真有字形：字阶必须落在有字形块的档位，
+   * 否则 text_fit 会一个字都画不出来，只剩一块空卡片。 */
+  CHECK(count_ink(6, 36, 114, 20, palette->surface) > 20);
+
   /* 配网脏区检测：状态文案变化时必须触发重绘。 */
   SystemSnapshot next_snap = snap;
   UiRect rects[8];
@@ -362,6 +366,31 @@ static void test_provision_screen_renders(void) {
   CHECK(snap.ui_mode == kUiModeClock);
 }
 
+/** @brief 无中文块的档位画中文必须回退成 '?'，不能读相邻档位的 ASCII 字形。 */
+static void test_font_fallback_on_ascii_only_tier(void) {
+  static uint16_t cjk_frame[kDisplayWidth * kDisplayHeight];
+  const UiSurface surface = {g_frame, kDisplayWidth, kDisplayHeight, 0};
+  const uint16_t fg = 0xFFFFu;
+  const uint16_t bg = 0x0000u;
+
+  /* 14 px 档位只含 ASCII 块，画中文必须与画 '?' 完全一致且不越界。 */
+  memset(g_frame, 0, sizeof(g_frame));
+  int cjk_width = ui_font_draw(&surface, 8, 20, 14, "中", fg, bg);
+  memcpy(cjk_frame, g_frame, sizeof(g_frame));
+
+  memset(g_frame, 0, sizeof(g_frame));
+  int fallback_width = ui_font_draw(&surface, 8, 20, 14, "?", fg, bg);
+
+  CHECK(cjk_width > 0);
+  CHECK(fallback_width > 0);
+  CHECK(cjk_width == fallback_width);
+  CHECK(memcmp(cjk_frame, g_frame, sizeof(g_frame)) == 0);
+  /* 回退字形必须真的落在缓冲里，而不是一片空白。 */
+  CHECK(count_ink(0, 0, kDisplayWidth, kDisplayHeight, bg) > 0);
+  /* 宽度查询口径必须与绘制一致。 */
+  CHECK(ui_font_width(14, "中") == ui_font_width(14, "?"));
+}
+
 int main(void) {
   if (!asset_store_init()) {
     fprintf(stderr, "资源初始化失败\n");
@@ -379,6 +408,7 @@ int main(void) {
   test_clock_text_visible();
   test_argument_validation();
   test_provision_screen_renders();
+  test_font_fallback_on_ascii_only_tier();
   if (g_failures != 0) {
     fprintf(stderr, "%d 项失败\n", g_failures);
     return 1;

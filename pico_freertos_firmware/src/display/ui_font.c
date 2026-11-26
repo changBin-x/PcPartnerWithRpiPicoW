@@ -30,6 +30,7 @@ typedef struct {
   int ascii_adv;      /**< ASCII 步进 */
   uint32_t cjk_off;   /**< 中文块在 blob 内的绝对偏移 */
   uint32_t ascii_off; /**< ASCII 块在 blob 内的绝对偏移 */
+  bool has_cjk;       /**< 该档是否真的生成中文块 */
 } FontTier;
 
 static const uint8_t* s_blob;              /**< 资源首字节 */
@@ -153,6 +154,16 @@ bool ui_font_init(const AssetBlob* blob) {
       return false;
     }
   }
+  /* 逐档核实中文块是否真的存在：块长必须够放下全部汉字，否则该档只有
+     ASCII，画中文时应回退到 '?'，绝不能越界读到下一档的字形。 */
+  for (int i = 0; i < tiers; ++i) {
+    uint32_t next_off = (i + 1 < tiers) ? s_tiers[i + 1].ascii_off : total;
+    uint32_t cjk_cell =
+        ((uint32_t)s_tiers[i].cjk_adv * (uint32_t)s_tiers[i].px + 1u) / 2u;
+    uint64_t need = (uint64_t)(uint32_t)count * (uint64_t)cjk_cell;
+    s_tiers[i].has_cjk = (next_off > s_tiers[i].cjk_off) &&
+                         ((uint64_t)(next_off - s_tiers[i].cjk_off) >= need);
+  }
   s_tier_count = tiers;
   s_blob = data;
   s_blob_size = total;
@@ -189,7 +200,8 @@ int ui_font_width(int px, const char* text) {
     if (cp >= 32u && cp <= 126u) {
       width += tier->ascii_adv;
     } else {
-      width += tier->cjk_adv;
+      /* 无中文块的档位会回退画 '?'，宽度必须按 ASCII 步进报，否则排版错位。 */
+      width += tier->has_cjk ? tier->cjk_adv : tier->ascii_adv;
     }
     cursor += used;
   }
@@ -211,7 +223,9 @@ int ui_font_draw(const UiSurface* surface, int x, int y, int px,
     cursor += used;
     bool ascii = (cp >= 32u && cp <= 126u);
     int index = ascii ? (int)cp - 32 : charset_index(cp);
-    if (!ascii && index < 0) {
+    /* 该档没有中文块时绝不能访问 cjk_off：那里是下一档的 ASCII 块，
+       会画出别人的字形。未知/不支持的字一律回退为 '?'。 */
+    if (!ascii && (!tier->has_cjk || index < 0)) {
       ascii = true;
       index = (int)'?' - 32;
     }

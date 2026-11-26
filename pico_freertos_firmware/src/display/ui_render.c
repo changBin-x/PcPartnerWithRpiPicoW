@@ -923,7 +923,7 @@ static void ui_render_provision(const UiSurface* s, const SystemSnapshot* snap,
 
   text_at(s, 6, 20, 8, p->muted, p->bg, "请连接热点或插 USB");
   gfx_round_fill(s, 4, 33, 120, 26, 3, p->surface);
-  text_fit(s, 10, 40, 12, 118, p->fg, p->surface, ap_ssid);
+  text_fit(s, 8, 41, 9, 120, p->fg, p->surface, ap_ssid);
 
   text_at(s, 6, 66, 8, p->muted, p->bg, "配对码");
   gfx_round_fill(s, 4, 79, 120, 38, 3, p->accent);
