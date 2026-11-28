@@ -130,6 +130,7 @@ static void udp_listener_receive(void* argument, struct udp_pcb* pcb,
     } else if (xQueueSend(s_queue, &received, 0) != pdPASS) {
       ++s_dropped_packets;
     }
+    wipe_packet_data(&received);
   }
   pbuf_free(packet);
 }
@@ -156,7 +157,7 @@ static void udp_listener_maybe_send_heartbeat(bool force_probe) {
 }
 
 /* 两段式收包分流：指标 -> SoftAP 配网 -> CTL 控制；仅 probe 包返回 true。 */
-static bool udp_listener_handle_packet(const UdpPacket* packet) {
+static bool udp_listener_handle_packet(UdpPacket* packet) {
   const TickType_t now_tick = xTaskGetTickCount();
   const uint32_t now_ms = (uint32_t)(now_tick * portTICK_PERIOD_MS);
   if (metrics_parser_maybe_expire_session(&s_parser, s_metrics_session_active,
