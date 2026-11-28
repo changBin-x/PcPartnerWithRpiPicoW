@@ -5,6 +5,8 @@
 - 有线/无线网卡的自动选择与显式指定；
 - 虚拟网卡（WSL、Tailscale、Docker、Hyper-V、Clash/TUN 等）过滤；
 - TUN 代理（198.18.0.0/15）抢占默认路由时，自动选网仍落到真实局域网；
+- 双 IP 物理网卡（``192.168.2.1`` 与 ``192.168.10.9``）按默认网关所在
+  子网选中真正连通设备的那条地址；
 - 本机 IPv4 变化后套接字的关闭与重新绑定，换网卡立即唤醒；
 - 发送、暂停、恢复与停止的完整时序，暂停中停止不挂死；
 - 发送失败的错误记录、端点清理与下一拍自动恢复；
@@ -152,11 +154,12 @@ def _wait_until(predicate, timeout: float = 3.0) -> bool:
 class SelectInterfaceTests(unittest.TestCase):
     """验证网卡发现、虚拟网卡过滤与自动/显式选择规则。"""
 
+    @patch("companion.metrics_runner._default_gateway_ips", return_value=[])
     @patch("companion.metrics_runner._default_route_ip", return_value="192.168.1.25")
     @patch("companion.metrics_runner.psutil.net_if_stats")
     @patch("companion.metrics_runner.psutil.net_if_addrs")
     def test_select_active_interface_supports_wifi_and_skips_virtual(
-        self, net_if_addrs, net_if_stats, _default_route
+        self, net_if_addrs, net_if_stats, _default_route, _default_gateway
     ):
         """默认路由落在 WLAN 上时选中无线网卡，并跳过虚拟适配器。"""
         addresses = {
@@ -173,11 +176,41 @@ class SelectInterfaceTests(unittest.TestCase):
             ("WLAN", "192.168.1.25", "192.168.1.255"),
         )
 
+    @patch("companion.metrics_runner._default_gateway_ips", return_value=["192.168.10.1"])
+    @patch("companion.metrics_runner._default_route_ip", return_value="198.18.0.1")
+    @patch("companion.metrics_runner.psutil.net_if_stats")
+    @patch("companion.metrics_runner.psutil.net_if_addrs")
+    def test_auto_mode_prefers_dual_ip_nic_holding_lan_gateway(
+        self, net_if_addrs, net_if_stats, _default_route, _default_gateway
+    ):
+        """同一物理网卡有多个 IP 时，必须选中有默认网关的那个子网地址。
+
+        现场场景：``以太网`` 同时持有 ``192.168.2.1/24``（无网关，且排在
+        前面）与 ``192.168.10.9/24``（网关 ``192.168.10.1``，Pico W 与摄像头
+        所在网段）；FlClash 的 TUN 抢走默认路由后地址探测只会返回
+        ``198.18.0.1``。旧实现每张网卡只取第一个 IPv4 并跳过后面的地址，
+        于是广播被发到 ``192.168.2.255``，设备永远收不到探测包。
+        """
+        addresses = {
+            "FlClash": [_ipv4("198.18.0.1", "255.255.0.0")],
+            "以太网": [_ipv4("192.168.2.1"), _ipv4("192.168.10.9")],
+        }
+        net_if_addrs.return_value = addresses
+        net_if_stats.return_value = _all_up(addresses)
+
+        self.assertEqual(
+            select_active_interface("auto"),
+            ("以太网", "192.168.10.9", "192.168.10.255"),
+        )
+        # 同一张网卡的两个地址不能在界面下拉框里重复出现。
+        self.assertEqual(list_available_interfaces(), ["以太网"])
+
+    @patch("companion.metrics_runner._default_gateway_ips", return_value=[])
     @patch("companion.metrics_runner._default_route_ip", return_value="198.18.0.1")
     @patch("companion.metrics_runner.psutil.net_if_stats")
     @patch("companion.metrics_runner.psutil.net_if_addrs")
     def test_auto_mode_skips_clash_tun_holding_default_route(
-        self, net_if_addrs, net_if_stats, _default_route
+        self, net_if_addrs, net_if_stats, _default_route, _default_gateway
     ):
         """FlClash 的 TUN 网卡抢到默认路由时，auto 仍必须选真实有线网卡。
 
@@ -203,11 +236,12 @@ class SelectInterfaceTests(unittest.TestCase):
             ("FlClash", "198.18.0.1", "198.18.255.255"),
         )
 
+    @patch("companion.metrics_runner._default_gateway_ips", return_value=[])
     @patch("companion.metrics_runner._default_route_ip", return_value="198.18.0.1")
     @patch("companion.metrics_runner.psutil.net_if_stats")
     @patch("companion.metrics_runner.psutil.net_if_addrs")
     def test_auto_mode_skips_tunnel_networks_by_address(
-        self, net_if_addrs, net_if_stats, _default_route
+        self, net_if_addrs, net_if_stats, _default_route, _default_gateway
     ):
         """网卡改名成 Ethernet 也骗不过地址过滤：基准测试/NAT/链路本地全跳过。"""
         addresses = {
@@ -225,11 +259,12 @@ class SelectInterfaceTests(unittest.TestCase):
         )
         self.assertEqual(list_available_interfaces(), ["以太网"])
 
+    @patch("companion.metrics_runner._default_gateway_ips", return_value=[])
     @patch("companion.metrics_runner._default_route_ip", return_value="192.168.1.25")
     @patch("companion.metrics_runner.psutil.net_if_stats")
     @patch("companion.metrics_runner.psutil.net_if_addrs")
     def test_select_active_interface_respects_explicit_nic(
-        self, net_if_addrs, net_if_stats, _default_route
+        self, net_if_addrs, net_if_stats, _default_route, _default_gateway
     ):
         """显式指定有线网卡时，默认路由所在的无线的确不再抢选。"""
         addresses = {

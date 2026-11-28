@@ -313,6 +313,45 @@ class EphemeralSocketTests(unittest.TestCase):
         self.assertEqual(raw.timeouts, [])
 
 
+class DefaultBroadcastIpTests(unittest.TestCase):
+    """验证广播地址优先复用统一的自动选网结果。"""
+
+    def test_uses_selected_nic_broadcast_when_tun_hijacks_route(self):
+        """TUN 抢走默认路由时，广播地址必须取自选网结果而不是 198.18.0.x。
+
+        现场场景：FlClash 把 ``0.0.0.0/0`` 指向 ``198.18.0.1``，旧实现
+        用 ``connect("223.5.5.5", 53)`` 探测出口地址，于是把 CTL/probe 发到
+        ``198.18.0.3``，Pico W 一条都收不到。修复后必须直接用
+        ``select_active_interface("auto")`` 给出的定向广播地址，且不再做
+        无谓的 UDP 探测。
+        """
+        selected = ("以太网", "192.168.10.9", "192.168.10.255")
+        with mock.patch(
+            "companion.metrics_runner.select_active_interface",
+            return_value=selected,
+        ) as selector, mock.patch.object(
+            device_link.socket, "socket"
+        ) as socket_factory:
+            self.assertEqual(
+                device_link._default_broadcast_ip(), "192.168.10.255"
+            )
+
+        selector.assert_called_once_with("auto")
+        socket_factory.assert_not_called()
+
+    def test_falls_back_to_limited_broadcast_when_selection_fails(self):
+        """选网失败且探测套接字也建不起来时，退回受限广播而不是抛错。"""
+        with mock.patch(
+            "companion.metrics_runner.select_active_interface",
+            side_effect=RuntimeError("没有可用网卡"),
+        ), mock.patch.object(
+            device_link.socket, "socket", side_effect=OSError("无网络")
+        ):
+            self.assertEqual(
+                device_link._default_broadcast_ip(), "255.255.255.255"
+            )
+
+
 class DeviceLinkTests(unittest.TestCase):
     """验证心跳、探测、控制下发、USB 串口与 SoftAP 指令。"""
 

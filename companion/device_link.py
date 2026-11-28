@@ -205,16 +205,29 @@ def _default_ephemeral_socket() -> socket.socket:
 
 
 def _default_broadcast_ip() -> str:
-    """计算本机默认出口网卡的定向广播地址。
+    """计算本机用于下发 CTL/probe 的 IPv4 定向广播地址。
 
-    先用一次无数据的 UDP ``connect`` 获取出口源 IP，再用 psutil 找到该 IP
-    对应的 IPv4 掩码并算出定向广播地址；任何一步失败（含 psutil 枚举抛出
-    ``psutil.Error``）都回退到受限广播 ``255.255.255.255``，保证同链路设备
-    仍能收到探测包。
+    优先复用 :func:`companion.metrics_runner.select_active_interface` 的选网
+    结果：它会跳过代理 TUN 网卡，并在双 IP 物理网卡上挑出真实网关所在的
+    子网，因此广播地址与指标上报走同一条链路。
+
+    只有当选网模块不可用（导入失败、无任何可用网卡等）时，才退回旧做法：
+    用一次无数据的 UDP ``connect`` 获取出口源 IP，再用 psutil 找到该 IP
+    对应的掩码算出定向广播；这里的出口 IP 可能被 TUN 代理劫持成
+    ``198.18.0.1``，所以仅作为最后的兜底，任何一步失败都回退受限广播
+    ``255.255.255.255``，保证同链路设备仍能收到探测包。
 
     Returns:
         可用的 IPv4 广播地址字符串。
     """
+    try:
+        from .metrics_runner import select_active_interface
+
+        return select_active_interface("auto")[2]
+    except (RuntimeError, OSError, ValueError, ImportError):
+        # 选网不可用时退回路由探测；不记录日志，调用方每 10 秒重试一次。
+        pass
+
     probe = None
     try:
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

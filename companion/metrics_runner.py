@@ -15,9 +15,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import ipaddress
 import math
+import os
 import socket
+import struct
 import threading
 import time
 from collections.abc import Callable
@@ -81,6 +84,36 @@ _LAN_NETWORKS = tuple(
 )
 # 连续失败后的重试等待时间，最后一档封顶。
 _BACKOFF_SECONDS = (0.5, 1.0, 2.0, 5.0)
+# GetIpForwardTable 的返回值：传入缓冲区不足，需要按回填的 size 重新申请。
+_ERROR_INSUFFICIENT_BUFFER = 122
+# 默认路由的 dwForwardDest 恒为 0（全零目的网段）。
+_DEFAULT_ROUTE_DEST = 0
+
+
+class _MIB_IPFORWARDROW(ctypes.Structure):
+    """Windows IP 转发表单行（``MIB_IPFORWARDROW``），字段全为 32 位。
+
+    ``dwForwardDest`` 为目的网段的网络字节序 DWORD，``dwForwardNextHop``
+    为下一跳地址；其余字段与选网无关，但必须完整声明，否则
+    ``ctypes.sizeof`` 会小于真实结构体，导致按行解析时错位。
+    """
+
+    _fields_ = (
+        ("dwForwardDest", ctypes.c_uint32),
+        ("dwForwardMask", ctypes.c_uint32),
+        ("dwForwardPolicy", ctypes.c_uint32),
+        ("dwForwardNextHop", ctypes.c_uint32),
+        ("dwForwardIfIndex", ctypes.c_uint32),
+        ("dwForwardType", ctypes.c_uint32),
+        ("dwForwardProto", ctypes.c_uint32),
+        ("dwForwardAge", ctypes.c_uint32),
+        ("dwForwardNextHopAS", ctypes.c_uint32),
+        ("dwForwardMetric1", ctypes.c_uint32),
+        ("dwForwardMetric2", ctypes.c_uint32),
+        ("dwForwardMetric3", ctypes.c_uint32),
+        ("dwForwardMetric4", ctypes.c_uint32),
+        ("dwForwardMetric5", ctypes.c_uint32),
+    )
 
 
 def _is_virtual_interface(name: str) -> bool:
@@ -166,7 +199,73 @@ def _default_route_ip() -> str | None:
     return str(parsed)
 
 
-def _ipv4_candidates(*, include_virtual: bool = False) -> list[tuple[str, str, str]]:
+def _default_gateway_ips() -> list[str]:
+    """读取 Windows 路由表中的所有默认网关地址。
+
+    直接调用 ``iphlpapi!GetIpForwardTable`` 读取内核转发表，只保留
+    ``dwForwardDest == 0``（默认路由）行的下一跳，并用
+    :func:`_is_auto_address` 过滤掉 ``0.0.0.0``、链路本地等无效值。全程
+    不创建子进程，避免在界面线程上等待 ``route print``。
+
+    为什么需要它：代理软件（FlClash/Mihomo 等）会把 TUN 网卡设成
+    ``198.18.0.1`` 并抢走 ``0.0.0.0/0``，此时 UDP 探测只能拿到假地址；但
+    物理网卡上仍保留着指向真实路由器的默认路由项，据此就能判断哪个本机
+    地址所在子网真正通向外网。
+
+    Returns:
+        去重后的默认网关 IPv4 字符串列表。非 Windows 平台、ctypes 不可用、
+        系统调用失败或没有合法默认路由时返回空列表（所有失败路径都已折叠，
+        本函数不向调用方抛错）。
+    """
+    if os.name != "nt":
+        return []
+    try:
+        iphlpapi = ctypes.windll.iphlpapi
+    except (AttributeError, OSError):
+        return []
+    get_table = iphlpapi.GetIpForwardTable
+    get_table.argtypes = (
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_int,
+    )
+    get_table.restype = ctypes.c_ulong
+
+    # 第一次调用只问“需要多大缓冲区”，返回 122 属正常流程。
+    size = ctypes.c_ulong(0)
+    if get_table(None, ctypes.byref(size), 0) != _ERROR_INSUFFICIENT_BUFFER:
+        return []
+    buffer = ctypes.create_string_buffer(max(size.value, 1))
+    if get_table(buffer, ctypes.byref(size), 0) != 0:
+        return []
+
+    header_size = ctypes.sizeof(ctypes.c_uint32)
+    row_size = ctypes.sizeof(_MIB_IPFORWARDROW)
+    try:
+        count = int(ctypes.cast(buffer, ctypes.POINTER(ctypes.c_uint32))[0])
+    except (TypeError, ValueError):
+        return []
+    if count <= 0 or header_size + row_size * count > len(buffer.raw):
+        return []
+    rows = (_MIB_IPFORWARDROW * count).from_buffer_copy(
+        buffer.raw[header_size : header_size + row_size * count]
+    )
+
+    gateways: list[str] = []
+    for row in rows:
+        if row.dwForwardDest != _DEFAULT_ROUTE_DEST:
+            continue
+        # DWORD 里存的是网络字节序地址，按小端打包才能还原点分十进制。
+        try:
+            gateway = socket.inet_ntoa(struct.pack("<I", row.dwForwardNextHop))
+        except (OSError, struct.error):
+            continue
+        if _is_auto_address(gateway):
+            gateways.append(gateway)
+    return list(dict.fromkeys(gateways))
+
+
+def _ipv4_candidates(*, include_virtual: bool = False) -> list[tuple[str, str, str, str]]:
     """枚举可用于广播的网卡、本机 IPv4 与定向广播地址。
 
     Args:
@@ -176,9 +275,11 @@ def _ipv4_candidates(*, include_virtual: bool = False) -> list[tuple[str, str, s
             混入候选。
 
     Returns:
-        按网卡名排序的 ``(名称, 本机 IPv4, 广播地址)`` 列表。每张网卡只取
-        第一个合法单播 IPv4；未启用、无地址、地址非法或子网不支持定向
-        广播的网卡会被静默跳过。
+        按网卡名排序的 ``(名称, 本机 IPv4, 广播地址, 子网掩码)`` 列表。同一
+        网卡上的每个合法单播 IPv4 都会保留为一条独立候选——物理网卡挂多个
+        地址（如 ``192.168.2.1/24`` 与 ``192.168.10.9/24``）时，只有全部保留
+        才能按默认网关找到真正连通设备的子网；未启用、无地址、地址非法或
+        子网不支持定向广播的网卡会被静默跳过。
 
     Raises:
         RuntimeError: ``psutil`` 读取网卡信息失败时抛出。
@@ -190,7 +291,7 @@ def _ipv4_candidates(*, include_virtual: bool = False) -> list[tuple[str, str, s
         detail = str(exc) or exc.__class__.__name__
         raise RuntimeError(f"无法读取网卡信息：{detail}") from exc
 
-    candidates: list[tuple[str, str, str]] = []
+    candidates: list[tuple[str, str, str, str]] = []
     for name in sorted(addresses):
         if not include_virtual and _is_virtual_interface(name):
             continue
@@ -212,8 +313,7 @@ def _ipv4_candidates(*, include_virtual: bool = False) -> list[tuple[str, str, s
                 continue
             if not include_virtual and not _is_auto_address(address):
                 continue
-            candidates.append((name, address, broadcast))
-            break
+            candidates.append((name, address, broadcast, netmask))
     return candidates
 
 
@@ -221,31 +321,102 @@ def list_available_interfaces() -> list[str]:
     """返回可用于上报指标的物理网卡名列表。
 
     Returns:
-        已排序的网卡名列表；过滤掉未启用、虚拟/隧道以及没有合法 IPv4
-        地址的适配器，也过滤掉只剩 ``198.18.0.0/15``、``100.64.0.0/10``、
-        ``169.254.0.0/16`` 地址的伪局域网网卡。没有可用网卡时返回空列表。
+        已排序且去重的网卡名列表；过滤掉未启用、虚拟/隧道以及没有合法
+        IPv4 地址的适配器，也过滤掉只剩 ``198.18.0.0/15``、``100.64.0.0/10``、
+        ``169.254.0.0/16`` 地址的伪局域网网卡。多 IP 网卡只出现一次，避免
+        界面下拉框重复。没有可用网卡时返回空列表。
 
     Raises:
         RuntimeError: 无法读取网卡信息时抛出。
     """
-    return [name for name, _, _ in _ipv4_candidates()]
+    # 迭代顺序已是网卡名升序，按名去重即可同时保留排序。
+    return list(dict.fromkeys(name for name, _, _, _ in _ipv4_candidates()))
 
 
-def select_active_interface(preferred_nic: str = "auto") -> tuple[str, str, str]:
+def _pick_candidate(
+    candidates: list[tuple[str, str, str, str]],
+    gateway_ips_fn: Callable[[], list[str]],
+) -> tuple[str, str, str, str]:
+    """在同组候选地址中按网关子网、默认路由与链路类型打分选优。
+
+    打分规则（可叠加）：
+
+    * ``+500``：候选地址所在子网包含某个真实默认网关。这是识别“物理网卡
+      挂着多个地址时哪个才通向设备”的唯一可靠信号，也比被 TUN 劫持的
+      默认路由更可信，因此权重最高；
+    * ``+100``：候选地址等于默认路由源地址（未被代理劫持时的强信号）；
+    * ``+10``：非无线网卡（有线链路更稳定）；
+    * ``+1``：RFC 1918 私有地址。
+
+    分数最高者胜出，同分时保留先出现（名称/地址枚举顺序）的候选，保证每次
+    结果可复现。
+
+    Args:
+        candidates: :func:`_ipv4_candidates` 返回的候选子集，调用方保证非空。
+        gateway_ips_fn: 默认网关读取函数，返回 ``192.168.10.1`` 之类的地址。
+
+    Returns:
+        胜出的 ``(名称, 本机 IPv4, 广播地址, 子网掩码)``。
+    """
+    route_ip = _default_route_ip()
+    try:
+        gateway_ips = list(gateway_ips_fn())
+    except (OSError, ValueError, RuntimeError):
+        # 读路由表失败不应阻止选网，退回只看默认路由与链路类型打分。
+        gateway_ips = []
+
+    best = candidates[0]
+    best_score = -1
+    for candidate in candidates:
+        name, address, _broadcast, netmask = candidate
+        score = 0
+        if gateway_ips:
+            subnet = ipaddress.IPv4Network(f"{address}/{netmask}", strict=False)
+            for gateway in gateway_ips:
+                try:
+                    parsed_gateway = ipaddress.IPv4Address(gateway)
+                except (ipaddress.AddressValueError, ValueError):
+                    continue
+                if parsed_gateway in subnet:
+                    score += 500
+                    break
+        # 只有落在候选（即非虚拟、非隧道网段）上的默认路由地址才值得重奖，
+        # 避免 TUN 网卡把系统默认路由抢走时把分数加给错误目标。
+        if route_ip is not None and address == route_ip:
+            score += 100
+        if not _is_wireless_interface(name):
+            score += 10
+        # 优先 RFC 1918 私有地址：候选虽已排除隧道网段，但仍可能混入公网地址。
+        parsed_address = ipaddress.IPv4Address(address)
+        if any(parsed_address in network for network in _LAN_NETWORKS):
+            score += 1
+        if score > best_score:
+            best, best_score = candidate, score
+    return best
+
+
+def select_active_interface(
+    preferred_nic: str = "auto",
+    *,
+    gateway_ips_fn: Callable[[], list[str]] | None = None,
+) -> tuple[str, str, str]:
     """选择本次广播使用的网卡、源地址与子网广播地址。
 
     自动模式的候选先按名称排除虚拟/隧道适配器，再按地址排除 TUN 代理常用
     的 ``198.18.0.0/15``、运营商级 NAT ``100.64.0.0/10`` 与链路本地
     ``169.254.0.0/16``，因此即使 Clash 之类把网卡改成无法识别的名字，也不
-    会抢走默认路由。打分规则：RFC 1918 局域网地址 ``+1``，本机地址等于默认
-    路由源地址 ``+100``，非无线网卡 ``+10``。分数最高者胜出，同分时取名称
-    排序靠前者，保证每次结果可复现。
+    会抢走默认路由。打分规则见 :func:`_pick_candidate`：默认网关所在子网
+    ``+500``、本机地址等于默认路由源地址 ``+100``、非无线网卡 ``+10``、
+    RFC 1918 地址 ``+1``。
 
-    显式指定网卡时直接使用该网卡（允许 VPN、TUN 等虚拟网卡，因为这是使用者
-    明确指定的路径），不做上述过滤。
+    显式指定网卡时只在同名网卡的多个地址之间打分（允许 VPN、TUN 等虚拟
+    网卡，因为这是使用者明确指定的路径），因此双 IP 物理网卡同样会选中
+    有网关的那个地址，而不是盲取第一条。
 
     Args:
         preferred_nic: 网卡名称；``"auto"`` 或空字符串表示自动选择。
+        gateway_ips_fn: 默认网关读取函数，默认 :func:`_default_gateway_ips`；
+            测试可注入固定列表，避免依赖宿主机真实路由表。
 
     Returns:
         ``(网卡名, 本机 IPv4 地址, 定向广播地址)``。
@@ -256,37 +427,25 @@ def select_active_interface(preferred_nic: str = "auto") -> tuple[str, str, str]
     if not isinstance(preferred_nic, str):
         raise RuntimeError("网卡名称必须是字符串")
     preferred = preferred_nic.strip()
+    gateway_reader = gateway_ips_fn or _default_gateway_ips
 
     if preferred and preferred.lower() != "auto":
         candidates = _ipv4_candidates(include_virtual=True)
-        for candidate in candidates:
-            if candidate[0] == preferred:
-                return candidate
-        names = "、".join(candidate[0] for candidate in candidates) or "（无）"
-        raise RuntimeError(f"网卡“{preferred}”不可用；当前可用网卡：{names}")
+        matched = [candidate for candidate in candidates if candidate[0] == preferred]
+        if not matched:
+            names = (
+                "、".join(dict.fromkeys(candidate[0] for candidate in candidates))
+                or "（无）"
+            )
+            raise RuntimeError(f"网卡“{preferred}”不可用；当前可用网卡：{names}")
+        best = _pick_candidate(matched, gateway_reader)
+        return best[0], best[1], best[2]
 
     candidates = _ipv4_candidates()
     if not candidates:
         raise RuntimeError("没有发现可用的 IPv4 网卡，请检查网络连接")
-
-    route_ip = _default_route_ip()
-    best = candidates[0]
-    best_score = -1
-    for candidate in candidates:
-        score = 0
-        # 优先 RFC 1918 私有地址：候选虽已排除隧道网段，但仍可能混入公网地址。
-        address = ipaddress.IPv4Address(candidate[1])
-        if any(address in network for network in _LAN_NETWORKS):
-            score += 1
-        # 只有落在候选（即非虚拟、非隧道网段）上的默认路由地址才值得重奖，
-        # 避免 TUN 网卡把系统默认路由抢走时把分数加给错误目标。
-        if route_ip is not None and candidate[1] == route_ip:
-            score += 100
-        if not _is_wireless_interface(candidate[0]):
-            score += 10
-        if score > best_score:
-            best, best_score = candidate, score
-    return best
+    best = _pick_candidate(candidates, gateway_reader)
+    return best[0], best[1], best[2]
 
 
 def _open_broadcast_socket(local_ip: str) -> socket.socket:
