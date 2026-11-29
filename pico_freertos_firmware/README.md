@@ -103,6 +103,97 @@ export FREERTOS_KERNEL_PATH="$HOME/pico-toolchain/FreeRTOS-Kernel"
 > cd "$PICO_SDK_PATH" && git submodule update --init lib/cyw43-driver lib/lwip lib/mbedtls
 > ```
 
+### 环境自检：本机是否满足构建条件
+
+在 `pico_freertos_firmware/` 下执行以下命令，逐项核对。**阻塞项**缺失会让 `build.sh` 直接失败；**可回退项**缺失不影响出包。
+
+```bash
+# 阻塞项 1：交叉编译器，需 ≥ 12.2.1
+arm-none-eabi-gcc --version | head -1
+
+# 阻塞项 2：CMake，需 ≥ 3.16
+cmake --version | head -1
+
+# 阻塞项 3：构建工具，Ninja 或 Make 至少有一个
+command -v ninja || command -v make
+
+# 阻塞项 4：Python，需 ≥ 3.8
+python3 --version
+
+# 阻塞项 5：pico-sdk，需 ≥ 2.3.1，且三个子模块非空
+if [ -d "${PICO_SDK_PATH:-}" ]; then
+  echo "PICO_SDK_PATH=$PICO_SDK_PATH"
+  git -C "$PICO_SDK_PATH" describe --tags --always
+  for m in lib/cyw43-driver lib/lwip lib/mbedtls; do
+    [ -n "$(ls -A "$PICO_SDK_PATH/$m" 2>/dev/null)" ] \
+      && echo "$m: OK" || echo "$m: 空目录，需初始化子模块"
+  done
+else
+  echo "pico-sdk: 未找到，请设置 PICO_SDK_PATH"
+fi
+
+# 阻塞项 6：FreeRTOS-Kernel 的 RP2040 port
+if [ -d "${FREERTOS_KERNEL_PATH:-}" ]; then
+  test -f "$FREERTOS_KERNEL_PATH/portable/ThirdParty/GCC/RP2040/FreeRTOS_Kernel_import.cmake" \
+    && echo "RP2040 port: OK" || echo "RP2040 port: 缺失"
+else
+  echo "FreeRTOS-Kernel: 未找到，请设置 FREERTOS_KERNEL_PATH"
+fi
+
+# 可回退项：picotool，缺失时 build.sh 用 tools/elf2uf2.py 转换 UF2
+command -v picotool || echo "picotool 缺失：可回退，不阻塞"
+```
+
+以 Ubuntu 24.04 为例，全部满足时编译器显示 13.2.x、CMake 显示 3.28 或更高、构建工具显示 Ninja 或 Make 的路径、Python 显示 3.12 或更高、SDK 显示 `2.3.1` 且三个子模块为 `OK`、RP2040 port 为 `OK`。阻塞项任一不满足时先按下一节补齐，再运行 `./build.sh`。
+
+### 依赖安装与补齐
+
+以下以 Ubuntu / WSL（Debian 系）为例。
+
+**1. 安装系统工具**
+
+```bash
+sudo apt update
+sudo apt install -y build-essential cmake ninja-build git python3 gcc-arm-none-eabi
+```
+
+该组包在 Ubuntu 24.04 上的候选版本为 `gcc-arm-none-eabi` 13.2、CMake 3.28.3、Ninja 1.11.1、Python 3.12.3，满足上节全部版本要求。若发行版提供的 `gcc-arm-none-eabi` 低于 12.2.1（例如旧版 Ubuntu），从 [Arm 官网 GNU Arm 工具链下载页](https://developer.arm.com/downloads/-/gnu-rm) 获取 12.2.1 或更高版本的 x86_64 Linux 压缩包，解压并加入 `PATH`：
+
+```bash
+ARCHIVE=/path/to/downloaded/arm-gnu-toolchain.tar.xz   # 改成实际下载路径
+mkdir -p "$HOME/pico-toolchain/arm-gnu-toolchain"
+tar -xf "$ARCHIVE" -C "$HOME/pico-toolchain/arm-gnu-toolchain" --strip-components=1
+export PATH="$HOME/pico-toolchain/arm-gnu-toolchain/bin:$PATH"
+arm-none-eabi-gcc --version | head -1
+```
+
+**2. 拉取 SDK 与内核**
+
+`build.sh` 默认从 `$HOME/pico-toolchain/` 读取工具链。拉取时把 pico-sdk 固定到 2.3.1，并用 `--recurse-submodules` 一次性带入 cyw43、lwIP、mbedTLS：
+
+```bash
+mkdir -p "$HOME/pico-toolchain"
+git clone -b 2.3.1 --recurse-submodules \
+  https://github.com/raspberrypi/pico-sdk.git "$HOME/pico-toolchain/pico-sdk"
+git clone https://github.com/FreeRTOS/FreeRTOS-Kernel.git \
+  "$HOME/pico-toolchain/FreeRTOS-Kernel"
+```
+
+若 clone 时遗漏了 `--recurse-submodules`，按上文「环境要求」中的命令补齐三个子模块。FreeRTOS-Kernel 只需包含 RP2040 port（自检已覆盖），但应在团队内固定到同一个 commit 以保证可复现：
+
+```bash
+git -C "$HOME/pico-toolchain/FreeRTOS-Kernel" rev-parse HEAD
+```
+
+**3. 导出路径**
+
+```bash
+export PICO_SDK_PATH="$HOME/pico-toolchain/pico-sdk"
+export FREERTOS_KERNEL_PATH="$HOME/pico-toolchain/FreeRTOS-Kernel"
+```
+
+要长期生效，把这两行追加到 `~/.bashrc` 或 `~/.zshrc`。重新执行上一节自检，确认阻塞项全部为 OK 后，回到 `pico_freertos_firmware/` 运行 `./build.sh`。
+
 ## 配网与密钥
 
 ### 默认路径：免重烧配网
