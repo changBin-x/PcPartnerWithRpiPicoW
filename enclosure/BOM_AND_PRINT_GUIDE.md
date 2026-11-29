@@ -20,7 +20,7 @@
 | 文件 | 格式 | 用途 |
 | --- | --- | --- |
 | [`build_enclosure.py`](build_enclosure.py) | Python | 全参数化 FreeCAD 建模脚本；修改文件顶部 `PARAMS` 后可一键重算并校验 0 干涉 |
-| [`pc_partner_enclosure.FCStd`](pc_partner_enclosure.FCStd) | FCStd | FreeCAD 工程文件，含 `Params` 参数表、2 个打印件与 3 个电子件干涉参考体 |
+| [`pc_partner_enclosure.FCStd`](pc_partner_enclosure.FCStd) | FCStd | FreeCAD 工程文件，含 `Params` 参数表、2 个打印件与 3 个参考体（Pico W、1.8 英寸屏、微动开关） |
 | [`stl/01_main_body.stl`](stl/01_main_body.stl) | STL | **① 一体 `15°` 极简主壳**（`32.23 cm³`，已自动旋转为**斜前脸朝下贴 PEI 热床**） |
 | [`stl/02_back_cover.stl`](stl/02_back_cover.stl) | STL | **② 平板多功能后盖**（`6.74 cm³`，已自动旋转为**平整背面朝下贴热床**） |
 | [`step/01_main_body.step`](step/01_main_body.step) | STEP | 主壳的通用 CAD 交换文件，便于改型或做夹具 |

@@ -4,7 +4,7 @@
 
 固件当前具备以下能力：
 
-- **5 套界面主题**：`0..4` 依次为 Swiss、TUI、Bento、Scope、HUD，短按 `GP15` 循环切换并写入 Flash。
+- **5 套界面主题**：`0..4` 依次为 Swiss、TUI、Bento、Scope、HUD，短按 `GP15` 循环切换，约 5 秒去抖后写入 Flash（Sector 511）。
 - **双通道天气**：桌面伴侣经 UDP 推送 Open-Meteo 实况（免 Key），或由固件内置高德 HTTPS 直连。
 - **免重烧配网**：通过 USB CDC `@PRV` 通道或 SoftAP 热点写入 Wi-Fi 凭据，保存在 Flash Sector 510（`0x101FE000`）。
 
@@ -24,7 +24,7 @@
 | 界面主题 | `0..4` 共 5 套：Swiss、TUI、Bento、Scope、HUD |
 | 天气 | 桌面伴侣推送 Open-Meteo + 固件内置高德 HTTPS，双通道 |
 | 配网 | USB CDC `@PRV` 与 SoftAP 门户，凭据写入 Sector 510（`0x101FE000`） |
-| 宿主测试 | 21/21 通过（WSL + CMake + CTest，本机约 0.5 s） |
+| 宿主测试 | 21/21 通过（WSL + CMake + CTest，约 0.5–0.7 s） |
 | 实机核验 | 已完成交叉编译、BOOTSEL 烧录与主要链路实测；24 小时压测与 SoftAP 网页实点待验收 |
 | 资源 | Flash `text` 约 1026 KB，RAM `bss` 约 197 KB，`.uf2` 2,094,080 字节 |
 
@@ -36,7 +36,7 @@
 - 仪表盘每 20 ms 取一次快照，只重绘脏区；RAM 超过 90% 时进度条转红。
 - 时钟页在 NTP 未同步时显示「时间同步中」，天气未就绪时显示占位。
 - 短按 `GP15`：按 `0..4` 顺序切换主题，并持久化到 Flash 的主题扇区。
-- 长按 `GP15` 3 秒：进入 SoftAP 配网，同时把配网入口暴露给桌面伴侣。
+- 长按 `GP15` 3 秒：进入 SoftAP 配网模式，屏幕显示热点名与 6 位配对码。
 
 ## 双核分工与交互链路
 
@@ -49,7 +49,7 @@ Pico W 的无线模块是 CYW43439。pico-sdk 提供了开箱即用的 `pico_cyw
 - **USB CDC 配网通道（`usb_config_link`）**：按行收发 JSON，应答统一带 `@PRV:` 前缀，支持 `info`、`scan`、`set_wifi`、`factory_reset`。
 - **UDP 8765 双通道监听（`udp_listener`）**：两段式分流，指标包交给 `metrics_parser`，SoftAP 配网包交给门户，CTL 控制包（`theme`／`wx`／`probe`）交给 `udp_control`。
 - **心跳回传（`heartbeat`）**：从合法 CTL 报文的源地址学习上位机，每 10 秒单播一条 HBEAT；收到 `probe` 立即回传，实现零配置探活。
-- **时间与服务**：`ntp_service` 对时并推进软时钟，`weather_service` 走 TLS 拉取高德天气，`lunar_service` 复核农历。
+- **时间与服务**：`ntp_service` 对时并推进软时钟，`weather_service` 走 TLS 拉取高德天气，`lunar_service` 以随固件打包的 HKO 表复核农历。
 - **监督（`supervisor`）**：每秒检查 Wi-Fi、UDP、NTP、天气、UI 与双核心跳共 7 个槽位，全部健康才喂狗，硬件看门狗超时 8000 ms。
 
 ### Core 1：渲染与按键
@@ -232,7 +232,7 @@ UDP 指标监听已启动：0.0.0.0:8765
 | `ntp_service` | 0 | 2 | 4 KB | 每秒推进软时钟，6 小时同步一次 |
 | `heartbeat_core0` | 0 | 2 | 2 KB | 1000 ms 签到，30 秒打一行日志 |
 | `heartbeat_core1` | **1** | 2 | 2 KB | 同上 |
-| `theme commit` | 0 | 2 | 1 KB | 事件驱动，短按后写主题扇区 |
+| `theme commit` | 0 | 2 | 1 KB | 事件驱动，短按后约 5 秒去抖写主题扇区 |
 | `weather_service` | 0 | 1 | 16 KB | 30 分钟刷新；TLS 握手吃栈 |
 | `tcpip_thread` | 0 | 3 | 8 KB | lwIP 协议栈 |
 | 定时器守护 | 任选 | 7 | 1 KB | FreeRTOS 软件定时器 |
@@ -253,7 +253,7 @@ UDP 指标监听已启动：0.0.0.0:8765
 | `dec` 合计 | 1,253,156 字节（`0x131f24`） |
 | `.uf2` | 2,094,080 字节（4090 块，起始地址 `0x10000000`） |
 
-RP2040 的 SRAM 共 264 KB，`bss` 占约 197 KB 后仍余约 66 KB，属于充裕的安全余量。Flash 为 2 MB，代码镜像从 `0x10000000` 起只占用约 1 MB，距离倒数第二扇区 Sector 510（`0x101FE000`，Wi-Fi 凭据区）还有约 1 MB 空白，因此主题与凭据的持久化不会与代码镜像相撞。
+RP2040 的 SRAM 共 264 KB，`bss` 占约 197 KB 后仍余约 66 KB，属于充裕的安全余量。Flash 为 2 MB，代码镜像从 `0x10000000` 起只占用约 1 MB，距离倒数第二扇区 Sector 510（`0x101FE000`，Wi-Fi 凭据区）还有约 1 MB 空白；主题数据放在紧随其后的 Sector 511。因此持久化区不会与代码镜像相撞。
 
 字模、农历表与两张根证书以 `const` 数据的形式嵌在 Flash 里（`asset_store`），不占 RAM。
 
@@ -303,14 +303,14 @@ pico_freertos_firmware/
     ├── generated/               由 Python 侧生成的协议样例
     ├── host_udp_sink.c          主机侧 UDP 收包桩
     ├── render_preview.c         预览图渲染工具
-    └── test_*.c                 21 个测试源文件
+    └── test_*.c                 宿主测试源文件（其中 21 个已注册到 ctest）
 ```
 
 字模、农历表与根证书放在本目录 `assets/`，构建时由 `CMakeLists.txt` 嵌入；生成脚本与主机联调脚本在仓库根的 `tools/` 下，`build.sh` 通过 `../tools/sync_secrets.py` 同步密钥。
 
 ## 测试
 
-所有不依赖硬件外设的部分都能在宿主机编译运行。请在 WSL 或 Linux 下执行（Windows 原生 MSVC 不是受支持的宿主组合）：
+所有不依赖硬件外设的部分都能在宿主机编译运行。请在 WSL 或 Linux 下，从仓库根目录执行（Windows 原生 MSVC 不是受支持的宿主组合）：
 
 ```bash
 cd pico_freertos_firmware/tests
@@ -321,7 +321,7 @@ ctest --test-dir build --output-on-failure
 
 > 测试要在 `pico_freertos_firmware/tests/` 下的构建目录里运行：字模与农历表是按 `../../assets/` 的相对路径读取的，放到 `/tmp` 会直接失败。
 
-本机实测 21/21 通过，总耗时约 0.5 s。相比旧的 13 项记录，新增覆盖 `udp_control`、`heartbeat`、`wifi_cred_store`、`softap_portal`、`usb_config_link`，并把渲染管线扩到 5 套主题的端到端验收。覆盖范围：
+本机实测 21/21 通过，总耗时约 0.5 s（不同宿主与磁盘位置通常落在 0.5–0.7 s）。相比旧的 13 项记录，新增覆盖 `udp_control`、`heartbeat`、`wifi_cred_store`、`softap_portal`、`usb_config_link`，并把渲染管线扩到 5 套主题的端到端验收。覆盖范围：
 
 | 分组 | 测试 |
 | --- | --- |
@@ -353,7 +353,7 @@ python3 tools/verify_udp_end_to_end.py
 | 启动与版本 | 真实 Pico W 在 `COM4` 枚举，串口报告 `FW 1.5.0` |
 | USB CDC 配网 | `@PRV` 请求与应答往返正常，可读取设备信息 |
 | 零配置探活 | 主机未配置设备地址时，`probe` 控制包可触发心跳单播回传 |
-| 主题切换 | `0..4` 五套主题逐一切换，断电重启后保持上次主题 |
+| 主题切换 | `0..4` 五套主题逐一切换，画面与配色正确 |
 | 时钟与天气 | NTP 对时成功，天气控制包推送后时钟页正确显示 |
 | 断线恢复 | 指标流中断后以 `seq=0` 重新开始，状态机正常恢复仪表盘 |
 | 画面核验 | 经 RTSP 相机回传屏幕画面，与宿主渲染结果一致 |
