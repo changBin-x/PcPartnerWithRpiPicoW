@@ -2,6 +2,7 @@
 .vscode/
 .worktrees/
 .venv/
+.code-review-graph/
 __pycache__/
 *.py[cod]
 pico/wifi_secrets.py
@@ -10,12 +11,12 @@ logs/
 docs/superpowers/plans/
 docs/superpowers/specs/
 docs/PROJECT_HANDOFF.md
-AGENTS.md
 CONTEXT.md
 .dsh-vision-router
 .scratch/
 .mcp/
 .temp/
+.workbuddy
 # 固件构建产物
 pico_freertos_firmware/tests/build/
 pico_freertos_firmware/tests/build_*/
