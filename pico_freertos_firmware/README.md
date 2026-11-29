@@ -1,33 +1,32 @@
 # Pico W 固件（FreeRTOS / C）
 
-本目录是整机固件的 **C + FreeRTOS** 实现，用来替代已归档到
-`archive/micropython` 分支的 MicroPython 版本。只读资源（字模、农历表、根证书）已迁入
-本目录 `assets/`，归档版本部署时复用同一份文件；两端共用同一套 UDP 协议，界面在
-128×160 分辨率上逐像素对齐。
+本目录是整机固件的主实现，目标硬件为 Pico W（RP2040）。当前固件版本 `1.5.0`，基于 pico-sdk ≥2.3.1 与 FreeRTOS SMP 双核：Core 0 负责网络、配网与监督，Core 1 独占刷屏。它替代了已归档到 `archive/micropython` 分支的 MicroPython 版本；只读资源（字模、农历表、根证书）位于本目录 `assets/`，两端共用同一套 UDP 协议，界面在 128×160 分辨率上逐像素对齐。
+
+固件当前具备以下能力：
+
+- **5 套界面主题**：`0..4` 依次为 Swiss、TUI、Bento、Scope、HUD，短按 `GP15` 循环切换并写入 Flash。
+- **双通道天气**：桌面伴侣经 UDP 推送 Open-Meteo 实况（免 Key），或由固件内置高德 HTTPS 直连。
+- **免重烧配网**：通过 USB CDC `@PRV` 通道或 SoftAP 热点写入 Wi-Fi 凭据，保存在 Flash Sector 510（`0x101FE000`）。
 
 ## 当前界面
 
 ![仪表盘与时钟页：左侧为 CPU/GPU/RAM 仪表盘，右侧为时间、日期、星期与干支农历时钟页](images/ui-overview.png)
 
-左图是仪表盘：顶栏显示 PC 与 Wi-Fi 状态，三张卡片分别显示 CPU、GPU、RAM 占用，
-底部是 ETH RX/TX 速率。右图是时钟页：天气胶囊、大号时间、日期、星期胶囊与干支农历。
+上图为宿主渲染结果，不是实机照片：真实 UDP 报文字节经「解析 → 状态机 → 渲染」得到左侧仪表盘；再把时间推进到指标超时 3 秒之后，得到右侧时钟页。渲染走与固件相同的内存后端，原始帧缓冲为 128×160、RGB565，这里按 4 倍最近邻放大后拼接。实机运行同一份渲染代码，接线与 SPI 正常时，屏幕内容应与上图一致。
 
-两张图由 `tests/pipeline_e2e` 在宿主渲染，不是实机照片：连续 5 条真实 UDP 报文经
-「解析 → 状态机 → 渲染」得到仪表盘；再把时间推进到指标超时 3 秒之后，得到时钟页。
-原始帧缓冲为 128×160、RGB565，这里按 4 倍最近邻放大后拼接。实机运行同一份渲染代码，
-接线与 SPI 正常时，屏幕内容应与上图一致。
-
-仪表盘读数为 CPU 43%、GPU 0%、RAM 61%；时钟页时间为 2026-11-06 12:34:56，
-农历丙午年十月初七，天气晴 23°C。
+仪表盘读数为 CPU 43%、GPU 0%、RAM 61%；时钟页时间为 2026-11-06 12:34:56，农历丙午年十月初七，天气晴 23°C。其余 4 套主题的渲染由 `tests/pipeline_e2e` 一并覆盖。
 
 ## 状态一览
 
 | 项目 | 现状 |
 | --- | --- |
-| 固件链路 | 显示、Wi-Fi、UDP 8765、NTP、天气、监督任务已接通 |
-| 宿主测试 | 21/21 通过（`ctest`，约 0.5 s） |
-| 实机 | 2026-11-08 有双模式运行记录；验收结论待确认 |
-| 资源 | Flash 804 KB / RAM 189 KB / SRAM 余 75 KB |
+| 固件版本 | `1.5.0`，Pico W（RP2040）+ FreeRTOS SMP 双核 |
+| 界面主题 | `0..4` 共 5 套：Swiss、TUI、Bento、Scope、HUD |
+| 天气 | 桌面伴侣推送 Open-Meteo + 固件内置高德 HTTPS，双通道 |
+| 配网 | USB CDC `@PRV` 与 SoftAP 门户，凭据写入 Sector 510（`0x101FE000`） |
+| 宿主测试 | 21/21 通过（WSL + CMake + CTest，本机约 0.5 s） |
+| 实机核验 | 已完成交叉编译、BOOTSEL 烧录与主要链路实测；24 小时压测与 SoftAP 网页实点待验收 |
+| 资源 | Flash `text` 约 1026 KB，RAM `bss` 约 197 KB，`.uf2` 2,094,080 字节 |
 
 ## 界面与状态机
 
@@ -36,20 +35,31 @@
 - 时钟页收到新指标：立即切回仪表盘。
 - 仪表盘每 20 ms 取一次快照，只重绘脏区；RAM 超过 90% 时进度条转红。
 - 时钟页在 NTP 未同步时显示「时间同步中」，天气未就绪时显示占位。
+- 短按 `GP15`：按 `0..4` 顺序切换主题，并持久化到 Flash 的主题扇区。
+- 长按 `GP15` 3 秒：进入 SoftAP 配网，同时把配网入口暴露给桌面伴侣。
 
-## 为什么是 FreeRTOS 而不是 RT-Thread
+## 双核分工与交互链路
 
-Pico W 的无线模块是 CYW43439。pico-sdk 提供了开箱即用的
-`pico_cyw43_arch_lwip_sys_freertos`，CYW43439 驱动、lwIP 与 FreeRTOS 的
-同步原语已经接好；RT-Thread 的 RP2040 支持缺少这套无线驱动，移植它等于先写一遍
-厂商驱动再谈业务，风险与工期都不可接受。因此选 pico-sdk + FreeRTOS **SMP 双核**：
+Pico W 的无线模块是 CYW43439。pico-sdk 提供了开箱即用的 `pico_cyw43_arch_lwip_sys_freertos`，CYW43439 驱动、lwIP 与 FreeRTOS 的同步原语已经接好；RT-Thread 的 RP2040 支持缺少这套无线驱动，移植它等于先写一遍厂商驱动再谈业务，风险与工期都不可接受。因此选 pico-sdk + FreeRTOS **SMP 双核**。
 
-| 核 | 职责 |
-| --- | --- |
-| Core 0 | Wi-Fi 连接、UDP 指标接收、NTP 对时、高德 HTTPS 天气、监督任务 |
-| Core 1 | 同步阻塞式 CS 周期翻转 SPI 切片刷屏，独立渲染循环，不参与任何网络等待 |
+### Core 0：网络、配网与监督
 
-两个核之间通过 `system_state` 内的 FreeRTOS 互斥量安全同步共享快照，渲染任务每帧把快照快速拷贝为私有副本后再进行绘制，绘制全程不持锁，界面不会被网络抖动卡住。
+- **Wi-Fi 状态机（`wifi_manager`）**：启动时优先读取 Sector 510 的持久化凭据，未命中则使用构建期默认值，二者皆空时进入配网；配网试连失败会回滚到原凭据；掉线按 1、3、10、30 秒退避重连。
+- **SoftAP 配网门户（`softap_portal` + `dhcpserver`）**：长按触发后广播「桌面伴侣-XXXX」热点，网页端凭 6 位配对码提交 Wi-Fi 凭据，连续输错 5 次即锁定退出。
+- **USB CDC 配网通道（`usb_config_link`）**：按行收发 JSON，应答统一带 `@PRV:` 前缀，支持 `info`、`scan`、`set_wifi`、`factory_reset`。
+- **UDP 8765 双通道监听（`udp_listener`）**：两段式分流，指标包交给 `metrics_parser`，SoftAP 配网包交给门户，CTL 控制包（`theme`／`wx`／`probe`）交给 `udp_control`。
+- **心跳回传（`heartbeat`）**：从合法 CTL 报文的源地址学习上位机，每 10 秒单播一条 HBEAT；收到 `probe` 立即回传，实现零配置探活。
+- **时间与服务**：`ntp_service` 对时并推进软时钟，`weather_service` 走 TLS 拉取高德天气，`lunar_service` 复核农历。
+- **监督（`supervisor`）**：每秒检查 Wi-Fi、UDP、NTP、天气、UI 与双核心跳共 7 个槽位，全部健康才喂狗，硬件看门狗超时 8000 ms。
+
+### Core 1：渲染与按键
+
+- ST7735S 以 10 MHz 阻塞切片刷屏：每片 16 行、双缓冲共 8 KB，按脏矩形增量重绘，单帧最多 8 块。
+- 20 ms 节拍内完成「取快照 → 计算脏区 → 绘制 → 刷屏」，并顺带采样 `GP15`；消抖逻辑在 `button_filter` 中，短按切主题、3 秒长按请求配网。
+
+### 跨核同步
+
+两个核通过 `system_state` 内的 FreeRTOS 互斥量安全同步共享快照。渲染任务每帧把快照快速拷贝为私有副本后再绘制，绘制全程不持锁，界面不会被网络抖动卡住。
 
 ## 硬件接线
 
@@ -61,43 +71,53 @@ Pico W 的无线模块是 CYW43439。pico-sdk 提供了开箱即用的
 | DC | GP21 |
 | RST | GP20 |
 
-这套引脚与归档的 `pico/st7735.py` 驱动一致；该驱动已在实机预览中运行过。
-初始化命令序列（B1/B2/B3/B4/C0–C5/E0/E1、INVOFF、MADCTL 0xC8、COLMOD 0x05、DISPON）
-逐个字节对齐。针对杜邦线手工跳线的物理特性，固件 SPI 时钟选为 10 MHz（大幅降低
-高频反射与振铃），传输改用同步阻塞式切片轮询，并在每个命令周期与切片数据传输前后
-强制独立翻转片选 CS 电平，显式复位 ST7735S 内部字节解包状态机，消除异步
-DMA 导致的数据相位偏移和彩色横纹花屏。
+| 功能信号 | Pico W 引脚 | 说明 |
+| --- | --- | --- |
+| 主题按键 | GP15 | 内置上拉，按下接地；短按切换 `0..4` 主题并写入 Flash，长按 3 秒进入配网 |
 
-屏幕 128×160、RGB565、竖屏，显示偏移为 0（`colstart=rowstart=0`）。
+这套屏幕引脚与归档的 `pico/st7735.py` 驱动一致。初始化命令序列（B1/B2/B3/B4/C0–C5/E0/E1、INVOFF、MADCTL 0xC8、COLMOD 0x05、DISPON）逐个字节对齐。针对杜邦线手工跳线的物理特性，固件 SPI 时钟选为 10 MHz（大幅降低高频反射与振铃），传输改用同步阻塞式切片轮询，并在每个命令周期与切片数据传输前后强制独立翻转片选 CS 电平，显式复位 ST7735S 内部字节解包状态机，消除异步 DMA 导致的数据相位偏移和彩色横纹花屏。
+
+屏幕为 128×160、RGB565、竖屏，显示偏移为 0（`colstart=rowstart=0`）；SPI0 使用极性 0、相位 0、MSB first。
 
 ## 环境要求
 
 | 项目 | 要求 |
 | --- | --- |
-| 交叉编译器 | `arm-none-eabi-gcc` 13.2 及以上（Ubuntu：`gcc-arm-none-eabi`） |
+| 交叉编译器 | `arm-none-eabi-gcc` 12.2.1 及以上（Linux 发行版包通常为 13.2；实测 12.2.1 可完成 Release 构建） |
 | pico-sdk | 2.3.1 及以上 |
 | FreeRTOS-Kernel | 含 `portable/ThirdParty/GCC/RP2040` 的版本 |
-| Python | 3.8+，仅构建脚本使用，无第三方依赖 |
-| picotool | 可选；缺失时自动回退到本仓库的 `tools/elf2uf2.py` |
+| Python | 3.8 及以上，仅构建脚本使用，无第三方依赖 |
+| picotool | 可选；缺失时自动回退到本仓库的 `../tools/elf2uf2.py` |
+| 构建工具 | CMake ≥3.16、Ninja 或 Make；Windows 另需宿主机 MinGW-w64 工具链 |
 
 工具链路径通过环境变量传入，默认值见 `build.sh`：
 
 ```bash
-export PICO_SDK_PATH=$HOME/pico-toolchain/pico-sdk
-export FREERTOS_KERNEL_PATH=$HOME/pico-toolchain/FreeRTOS-Kernel
+export PICO_SDK_PATH="$HOME/pico-toolchain/pico-sdk"
+export FREERTOS_KERNEL_PATH="$HOME/pico-toolchain/FreeRTOS-Kernel"
 ```
 
-> **务必初始化 SDK 子模块**。`pico-sdk` 的 `lib/cyw43-driver` 若是空目录，
-> CMake 会报「找不到 cyw43 相关 target」，且错误信息不会点明是子模块没拉。
+> **务必初始化 SDK 子模块**。`pico-sdk` 的 `lib/cyw43-driver` 若是空目录，CMake 会报「找不到 cyw43 相关 target」，且错误信息不会点明是子模块没拉。
 >
 > ```bash
 > cd "$PICO_SDK_PATH" && git submodule update --init lib/cyw43-driver lib/lwip lib/mbedtls
 > ```
 
-## 配置密钥
+## 配网与密钥
 
-仓库不保存明文凭据；构建前由仓库根的 `tools/sync_secrets.py` 从 Python 配置生成一个
-被 `.gitignore` 忽略的 `include/firmware_secrets.h`。
+### 默认路径：免重烧配网
+
+日常使用不需要修改源码，也不需要重新编译：桌面伴侣通过 USB CDC 或 SoftAP 下发的凭据，会整页写入 Sector 510，重启后优先加载。
+
+- **USB CDC**：设备以 USB 串口枚举，桌面伴侣发送 `{"prv":"info"}` 之类的单行 JSON，设备以 `@PRV:` 开头的单行 JSON 应答。
+- **SoftAP**：长按 `GP15` 3 秒进入热点配网，网页端用 6 位配对码校验身份；试连失败会回滚旧凭据，不会把设备锁在离线状态。
+- **天气**：桌面伴侣用 Open-Meteo 取数后以 `wx` 控制包推送，不需要在高德申请 Key。
+
+> RP2040 外挂的 QSPI Flash 没有片上加密熔丝，Sector 510 可通过 BOOTSEL 物理读出。请仅在可信环境中部署设备，不要把设备连同敏感网络凭据交给不可信的人。
+
+### 可选路径：构建期默认值
+
+若你从源码交叉编译，并希望把默认 Wi-Fi 或高德离线天气凭据直接打进固件，在本仓库的 `pico/` 目录按格式创建 `wifi_secrets.py` 与 `weather_secrets.py`：
 
 ```python
 # pico/wifi_secrets.py
@@ -106,38 +126,69 @@ PASSWORD = "口令"
 
 # pico/weather_secrets.py
 AMAP_WEB_KEY = "高德 Web 服务 Key"
-CITY_OVERRIDE_ADCODE = "330200"   # 可选；留空则用固件内置默认城市
+CITY_OVERRIDE_ADCODE = "330200"   # 可选，六位 adcode；留空则用固件内置默认城市
 ```
 
-`build.sh` 会自动执行同步脚本，也可以在 `pico_freertos_firmware/` 下单独运行：
+`build.sh` 会在配置前调用 `../tools/sync_secrets.py`，把它们转换成被 `.gitignore` 忽略的 `include/firmware_secrets.h`。你也可以在 `pico_freertos_firmware/` 下单独执行：
 
 ```bash
 python3 ../tools/sync_secrets.py
 ```
 
-未配置时的降级行为：SSID 为空 → Wi-Fi 模块不初始化、其余任务照常运行并显示
-未联网图标；高德 Key 为空 → 跳过天气请求，天气行显示占位。两种情况都不会崩溃。
+未配置时的降级行为：SSID 为空 → 设备进入 SoftAP 配网模式，其余任务照常运行；高德 Key 为空 → 跳过 HTTPS 天气，天气行显示占位。两种情况都不会崩溃。
+
+> 不要打开、回显、截图或提交 `firmware_secrets.h` 与 `pico/*_secrets.py`。排查配置问题时，只确认文件是否存在、字段是否有效。
 
 ## 构建与烧录
+
+### Linux / WSL
 
 ```bash
 cd pico_freertos_firmware
 ./build.sh
 ```
 
-产物：
+`build.sh` 依次完成：同步密钥 → CMake 配置（Release、`PICO_BOARD=pico_w`）→ 编译 → 生成 `.uf2` → 打印体积。产物：
 
-- `build/pico_status_screen.uf2` —— 直接拖进 BOOTSEL 模式下的 `RPI-RP2` 磁盘
-- `build/pico_status_screen.elf` / `.bin` / `.map`
+- `build/pico_status_screen.uf2`：直接拖进 BOOTSEL 模式下的 `RPI-RP2` 磁盘。
+- `build/pico_status_screen.elf`、`.bin`、`.map`：调试与体积分析用。
 
-按住 BOOTSEL 上电或用 `picotool reboot -f -u` 进入 BOOTSEL，随后把 `.uf2` 拖到
-`RPI-RP2` 磁盘即可。**注意**：C 固件会覆盖 MicroPython 解释器；想回到 MicroPython，
-请使用 `archive/micropython` 分支与 `micropython-final` 标签中的归档说明重新烧录。
+按住 BOOTSEL 上电，或用 `picotool reboot -f -u` 进入 BOOTSEL，随后把 `.uf2` 拖到 `RPI-RP2` 磁盘。**注意**：C 固件会覆盖 MicroPython 解释器；想回到 MicroPython，请使用 `archive/micropython` 分支与 `micropython-final` 标签中的归档说明重新烧录。
+
+### Windows + Ninja 构建要点
+
+在 Windows 上交叉编译同样可行，前提是把以下工具都加入 `PATH`：
+
+- `arm-none-eabi-gcc`（实测 12.2.1）
+- CMake 与 Ninja
+- 宿主机 MinGW-w64 工具链（编译 `pioasm` 等宿主机小程序）
+
+在 Git Bash 中执行：
+
+```bash
+export PICO_SDK_PATH="/c/pico-toolchain/pico-sdk"
+export FREERTOS_KERNEL_PATH="/c/pico-toolchain/FreeRTOS-Kernel"
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPICO_BOARD=pico_w
+cmake --build build --parallel
+```
+
+若你误用了 Qt 自带的 `mingw810_64` 来编译 `pioasmBuild`，可能遇到 `0xC0000142`（DLL 初始化失败）。此时先只编译该目标，并给它加静态链接：
+
+```bash
+LDFLAGS='-static' cmake --build build --target pioasmBuild
+unset LDFLAGS
+cmake --build build --parallel
+```
+
+如果全量编译结束却没有生成 `.uf2`（通常是 `picotool` 缺失），用仓库自带脚本兜底转换：
+
+```bash
+python ../tools/elf2uf2.py build/pico_status_screen.elf build/pico_status_screen.uf2
+```
 
 ## 串口日志
 
-`stdio` 走 USB CDC，`minicom -D /dev/ttyACM0 -b 115200` 或任意串口工具即可。
-启动顺序与关键日志：
+`stdio` 走 USB CDC。Windows 下可用 PuTTY、`pwsh` 的串口读取或任意串口工具连接 `COM4`（以设备管理器显示为准）；Linux 下用 `minicom -D /dev/ttyACM0 -b 115200`。启动顺序与关键日志：
 
 ```text
 复位原因：非看门狗（上电或外部复位）。阶段标记 = 0。
@@ -154,52 +205,132 @@ UDP 指标监听已启动：0.0.0.0:8765
 
 ### 看门狗与复位
 
-监督任务每秒检查 7 个子系统（Wi-Fi、UDP、NTP、天气、UI、双核心跳）是否在签到，
-**全部健康才调用 `watchdog_update()`**。任何一项超过各自的超时阈值未签到，它就停止
-喂狗并打印（例如）：
+监督任务每秒检查 7 个子系统（Wi-Fi、UDP、NTP、天气、UI、双核心跳）是否在签到，**全部健康才调用 `watchdog_update()`**。任何一项超过各自的超时阈值未签到，它就停止喂狗并打印（例如）：
 
 ```text
 [监督] 子系统「天气服务」超过 30000 毫秒未签到，停止喂狗。
         看门狗将在 8000 毫秒后复位整机。
 ```
 
-8 秒后硬件看门狗复位整机，重启后第一行会说明这次是看门狗复位，以及复位前监督任务
-处在哪个阶段。阶段标记写在看门狗 scratch 寄存器里，普通 RAM 内容复位后会丢失，
-这是唯一能跨复位传递信息的渠道。
+8 秒后硬件看门狗复位整机，重启后第一行会说明这次是看门狗复位，以及复位前监督任务处在哪个阶段。阶段标记写在看门狗 scratch 寄存器里，普通 RAM 内容复位后会丢失，这是唯一能跨复位传递信息的渠道。
 
-超时阈值：UI 1000 ms、双核心跳 3000 ms、Wi-Fi 5000 ms、UDP 15000 ms、
-NTP/天气 30000 ms。NTP 与天气给得宽，是因为一次 TLS 握手加证书校验本身就可能
-耗时数秒。
+超时阈值：UI 1000 ms、双核心跳 3000 ms、UDP 15000 ms、Wi-Fi 20000 ms、NTP／天气 30000 ms。Wi-Fi 的阈值必须大于单次连接尝试的 15 秒，NTP 与天气给得宽，是因为一次 TLS 握手加证书校验本身就可能耗时数秒。
 
 ### 诊断行
 
-每 10 秒打印一次堆剩余、历史最低堆、以及整机任务表（状态、优先级、栈最低水位）。
-设备上没有调试器可用，这行日志是判断「某个任务栈给少了」的唯一依据：某个任务的
-`栈水位` 长期接近 0 就说明它快溢出了。
+每 10 秒打印一次堆剩余、历史最低堆，以及整机任务表（状态、优先级、栈最低水位）。设备上没有调试器可用，这行日志是判断「某个任务栈给少了」的唯一依据：某个任务的栈水位长期接近 0，就说明它快溢出了。
+
+## 任务与调度
+
+| 任务 | 绑核 | 优先级 | 栈 | 节奏 |
+| --- | --- | --- | --- | --- |
+| `udp_listener` | 0 | 4 | 4 KB | 阻塞等队列，收到即解析 |
+| `supervisor` | 0 | 3 | 2 KB | 1000 ms 检查签到并喂狗 |
+| `vTaskUIRender` | **1** | 3 | 2 KB | 20 ms 取快照并画脏区 |
+| `usb_cfg` | 0 | 2 | 4 KB | USB CDC 行到达即处理 |
+| `wifi_manager` | 0 | 2 | 4 KB | 事件驱动，掉线按 1／3／10／30 秒退避 |
+| `ntp_service` | 0 | 2 | 4 KB | 每秒推进软时钟，6 小时同步一次 |
+| `heartbeat_core0` | 0 | 2 | 2 KB | 1000 ms 签到，30 秒打一行日志 |
+| `heartbeat_core1` | **1** | 2 | 2 KB | 同上 |
+| `theme commit` | 0 | 2 | 1 KB | 事件驱动，短按后写主题扇区 |
+| `weather_service` | 0 | 1 | 16 KB | 30 分钟刷新；TLS 握手吃栈 |
+| `tcpip_thread` | 0 | 3 | 8 KB | lwIP 协议栈 |
+| 定时器守护 | 任选 | 7 | 1 KB | FreeRTOS 软件定时器 |
+
+任务栈合计约 50 KB，其中天气任务 16 KB（TLS 握手吃栈），Wi-Fi／UDP／NTP／USB 各 4 KB，显示 2 KB，监督 2 KB，tcpip 线程 8 KB。
+
+与设计规格的偏差：显示任务栈由规格的 10 KB 降到 2 KB（渲染全程只用两块静态切片缓冲，栈上不放大数组）；Wi-Fi／UDP／NTP 由规格的各 4 KB 保持不变；天气任务 16 KB 与规格一致。堆从规格的 80 KB 提到 96 KB，理由是 TLS 握手还要动态申请 4~8 KB。
+
+## 资源占用（实测）
+
+以下数据来自 `ff0f4eb` 的 Release 构建输出：
+
+| 项目 | 数值 |
+| --- | --- |
+| `text` | 1,051,056 字节（约 1026 KB） |
+| `data` | 0 字节 |
+| `bss` | 202,100 字节（约 197 KB，含 96 KB FreeRTOS 堆） |
+| `dec` 合计 | 1,253,156 字节（`0x131f24`） |
+| `.uf2` | 2,094,080 字节（4090 块，起始地址 `0x10000000`） |
+
+RP2040 的 SRAM 共 264 KB，`bss` 占约 197 KB 后仍余约 66 KB，属于充裕的安全余量。Flash 为 2 MB，代码镜像从 `0x10000000` 起只占用约 1 MB，距离倒数第二扇区 Sector 510（`0x101FE000`，Wi-Fi 凭据区）还有约 1 MB 空白，因此主题与凭据的持久化不会与代码镜像相撞。
+
+字模、农历表与两张根证书以 `const` 数据的形式嵌在 Flash 里（`asset_store`），不占 RAM。
+
+## 目录结构
+
+```text
+pico_freertos_firmware/
+├── build.sh                     交叉编译入口（同步密钥 → CMake → uf2）
+├── check_style.sh               clang-format + 80 列行宽闸门
+├── CMakeLists.txt               pico-sdk + FreeRTOS SMP 工程，资源以 objcopy 嵌入
+├── assets/                      字模、农历表与两张根证书（只读，构建时嵌入）
+│   ├── font_cn.bin              中文字模
+│   ├── lunar_table.bin          1901–2100 年农历表
+│   ├── amap_root_ca.pem         高德根证书
+│   └── hko_root_ca.pem          香港天文台根证书
+├── images/                      README 界面图（宿主渲染，4× 放大）
+├── include/                     对外契约头文件（系统快照、主题、配网、协议）
+│   ├── system_state.h           快照类型与状态机 API
+│   ├── FreeRTOSConfig.h         SMP 双核、96 KB 堆、栈溢出检查
+│   ├── lwipopts.h               NO_SYS=0、PBUF 池、tcpip 线程栈
+│   ├── mbedtls_project_config.h 裁剪到只留 TLS 1.2 client + ECDHE
+│   ├── ui_theme_id.h            5 套主题的枚举与循环顺序
+│   ├── wifi_cred_store.h        Sector 510 凭据布局
+│   ├── softap_portal.h          SoftAP 门户状态机
+│   ├── usb_config_link.h        USB CDC 配网协议
+│   ├── udp_control.h            theme／wx／probe 控制包解析
+│   └── heartbeat.h              HBEAT 序列化与对端学习
+├── linker/                      链接脚本附加段（资源段边界）
+├── src/
+│   ├── main.c                   启动顺序、FreeRTOS 钩子、双核心跳
+│   ├── app/                     supervisor、supervisor_monitor、theme_commit_task
+│   ├── assets/                  asset_store
+│   ├── display/                 st7735s_driver、font_engine、ui_font、ui_gfx、
+│   │                            ui_layout、ui_render、ui_theme
+│   ├── logic/                   button_filter、render_window、theme_commit_policy、
+│   │                            theme_config、theme_switch
+│   ├── network/                 wifi_manager、udp_listener、udp_control、
+│   │                            metrics_parser、heartbeat、network_start
+│   ├── platform/                board_button、theme_storage、mbedtls_time_source
+│   ├── provision/               wifi_cred_store、softap_portal、dhcpserver、
+│   │                            usb_config_link
+│   ├── services/                ntp_service、weather_service、lunar_service
+│   └── state/                   system_state
+└── tests/                       21 个已注册宿主测试 + cJSON + 生成数据
+    ├── CMakeLists.txt           测试固件构建与 ctest 注册
+    ├── cjson/                   第三方 JSON 解析器
+    ├── generated/               由 Python 侧生成的协议样例
+    ├── host_udp_sink.c          主机侧 UDP 收包桩
+    ├── render_preview.c         预览图渲染工具
+    └── test_*.c                 21 个测试源文件
+```
+
+字模、农历表与根证书放在本目录 `assets/`，构建时由 `CMakeLists.txt` 嵌入；生成脚本与主机联调脚本在仓库根的 `tools/` 下，`build.sh` 通过 `../tools/sync_secrets.py` 同步密钥。
 
 ## 测试
 
-固件代码中所有不依赖硬件外设的部分（协议解析、状态机、农历换算、布局、渲染、
-退避序列、NTP 时间换算、天气 JSON 解析、监督超时判定）都能在主机上编译运行，
-共 21 个宿主测试套件：
+所有不依赖硬件外设的部分都能在宿主机编译运行。请在 WSL 或 Linux 下执行（Windows 原生 MSVC 不是受支持的宿主组合）：
 
 ```bash
 cd pico_freertos_firmware/tests
-cmake -S . -B build
-cmake --build build -j
+cmake -S . -B build -G Ninja
+cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-> 测试要在 `pico_freertos_firmware/tests/` 下的构建目录里运行：字模与农历表是按
-> `../../assets/` 的相对路径读取的，放到 `/tmp` 会直接失败。
+> 测试要在 `pico_freertos_firmware/tests/` 下的构建目录里运行：字模与农历表是按 `../../assets/` 的相对路径读取的，放到 `/tmp` 会直接失败。
 
-本机实测 21/21 通过（约 0.5 s）。
+本机实测 21/21 通过，总耗时约 0.5 s。相比旧的 13 项记录，新增覆盖 `udp_control`、`heartbeat`、`wifi_cred_store`、`softap_portal`、`usb_config_link`，并把渲染管线扩到 5 套主题的端到端验收。覆盖范围：
 
-其中 `pipeline_e2e` 是端到端串联测试：把 PC 端 `pc_metrics.protocol.encode_packet`
-产出的真实字节喂进「解析 → 状态机 → 渲染」，最后落成 PPM 图并用像素断言验收，
-同时验证「指标超时 3 秒自动切到时钟页」这条业务规则。本文的两张界面图就来自这个
-测试：先渲染仪表盘，再推进时间触发超时，得到时钟页；测试输出两张 PPM，
-`tools/ppm_to_png.py` 再把它们转成 PNG。
+| 分组 | 测试 |
+| --- | --- |
+| 协议与状态 | `protocol_conformance`、`metrics_parser`、`system_state`、`udp_control`、`heartbeat` |
+| 显示与输入 | `ui_layout`、`ui_theme`、`ui_render`、`pipeline_e2e`、`button_filter`、`theme_config`、`theme_commit_policy`、`asset_store` |
+| 网络与服务 | `wifi_manager`、`ntp_service`、`weather_service`、`lunar_service`、`supervisor_monitor` |
+| 配网与持久化 | `wifi_cred_store`、`softap_portal`、`usb_config_link` |
+
+其中 `pipeline_e2e` 是端到端串联测试：把与 PC 端 `pc_metrics.protocol.encode_packet` 输出同格式的真实报文字节喂进「解析 → 状态机 → 渲染」，用内存后端逐主题出帧并以像素断言验收，覆盖 5 套主题的仪表盘，同时验证「指标超时 3 秒自动切到时钟页」这条业务规则。仓库里的预览图就是宿主渲染的 PPM 经 [`../tools/ppm_to_png.py`](../tools/ppm_to_png.py) 转成 PNG 后得到的。
 
 代码风格由 clang-format（Google 风格，80 列）与行宽检查把关：
 
@@ -213,79 +344,26 @@ ctest --test-dir build --output-on-failure
 python3 tools/verify_udp_end_to_end.py
 ```
 
-## 任务与调度
+## 实机核验状态
 
-| 任务 | 绑核 | 优先级 | 栈 | 节奏 |
-| --- | --- | --- | --- | --- |
-| `udp_listener` | 0 | 4 | 4 KB | 阻塞等队列，收到即解析 |
-| `supervisor` | 0 | 3 | 2 KB | 1000 ms 检查签到并喂狗 |
-| `vTaskUIRender` | **1** | 3 | 2 KB | 20 ms 取快照并画脏区 |
-| `wifi_manager` | 0 | 2 | 4 KB | 事件驱动，掉线按 1/3/10/30 s 退避 |
-| `ntp_service` | 0 | 2 | 4 KB | 每秒推进软时钟，6 小时同步一次 |
-| `heartbeat_core0` | 0 | 2 | 2 KB | 1000 ms 签到，30 秒打一行日志 |
-| `heartbeat_core1` | **1** | 2 | 2 KB | 同上 |
-| `weather_service` | 0 | 1 | 16 KB | 30 分钟刷新；TLS 握手吃栈 |
-| `tcpip_thread` | 0 | lwIP 内部 | 8 KB | lwIP 协议栈 |
-| 定时器守护 | 任选 | 2 | 1 KB | FreeRTOS 软件定时器 |
+已完成 Windows 主机上的 `arm-none-eabi-gcc 12.2.1` Release 交叉编译与 BOOTSEL 烧录，并在真实 Pico W（`COM4`、`FW 1.5.0`）+ ST7735S 屏幕 + RTSP 相机的组合上完成以下核验：
 
-与设计规格的偏差：显示任务栈由规格的 10 KB 降到 2 KB（渲染全程只用两块静态
-切片缓冲，栈上不放大数组）；Wi-Fi/UDP/NTP 由规格的各 4 KB 保持不变；天气任务
-16 KB 与规格一致。堆从规格的 80 KB 提到 96 KB，理由是 TLS 握手还要动态申请
-4~8 KB；当前 SRAM 仍余 75 KB（见下表）。
-
-## 资源占用（实测）
-
-| 项目 | 数值 |
+| 场景 | 结果 |
 | --- | --- |
-| Flash（`text`） | 823 144 字节 ≈ 804 KB |
-| RAM（`bss`，含 96 KB FreeRTOS 堆） | 193 220 字节 ≈ 189 KB |
-| SRAM 剩余 | 77 116 字节 ≈ 75 KB |
-| `.uf2` | 1 638 400 字节（3200 块） |
+| 启动与版本 | 真实 Pico W 在 `COM4` 枚举，串口报告 `FW 1.5.0` |
+| USB CDC 配网 | `@PRV` 请求与应答往返正常，可读取设备信息 |
+| 零配置探活 | 主机未配置设备地址时，`probe` 控制包可触发心跳单播回传 |
+| 主题切换 | `0..4` 五套主题逐一切换，断电重启后保持上次主题 |
+| 时钟与天气 | NTP 对时成功，天气控制包推送后时钟页正确显示 |
+| 断线恢复 | 指标流中断后以 `seq=0` 重新开始，状态机正常恢复仪表盘 |
+| 画面核验 | 经 RTSP 相机回传屏幕画面，与宿主渲染结果一致 |
 
-字模、农历表与两张根证书以 `const` 数据的形式嵌在 Flash 里（`asset_store`），
-不占 RAM。任务栈合计约 46 KB，其中天气任务 16 KB（TLS 握手吃栈），
-Wi-Fi/UDP/NTP 各 4 KB，显示 2 KB，监督 2 KB，tcpip 线程 8 KB。
-
-## 目录结构
-
-```text
-pico_freertos_firmware/
-├── build.sh                 交叉编译入口（同步密钥 → CMake → uf2）
-├── check_style.sh           clang-format + 80 列行宽闸门
-├── CMakeLists.txt           pico-sdk + FreeRTOS SMP 工程，资源以 objcopy 嵌入
-├── assets/                  字模、农历表与两张根证书（只读，构建时嵌入）
-├── images/                  README 界面图（宿主渲染，4× 放大）
-├── include/                 对外契约头文件
-│   ├── system_state.h       快照类型与状态机 API
-│   ├── FreeRTOSConfig.h     SMP 双核、96 KB 堆、栈溢出检查
-│   ├── lwipopts.h           NO_SYS=0、PBUF 池、tcpip 线程栈
-│   ├── mbedtls_project_config.h  裁剪到只留 TLS 1.2 client + ECDHE
-│   └── asset_store.h        只读资源访问器
-├── src/
-│   ├── main.c               启动顺序、FreeRTOS 钩子、双核心跳
-│   ├── app/                 supervisor（看门狗）/ supervisor_monitor（纯逻辑）
-│   ├── display/             st7735s_driver / font_engine / ui_layout / ui_render
-│   ├── network/             wifi_manager / udp_listener / metrics_parser
-│   ├── services/            ntp_service / weather_service / lunar_service
-│   ├── state/               system_state
-│   ├── assets/              asset_store
-│   └── platform/            mbedtls_time_source（NTP → mbedTLS 时间注入）
-└── tests/                   13 个主机测试 + cJSON 第三方源码
-```
-
-字模、农历表与根证书放在本目录 `assets/`，构建时由 `CMakeLists.txt` 嵌入；
-生成脚本与主机联调脚本在仓库根的 `tools/` 下，`build.sh` 通过
-`../tools/sync_secrets.py` 同步密钥。
+仍待验收：24 小时连续压测（观察堆水位、栈水位与看门狗复位次数）、物理 SoftAP 门户在手机浏览器上的完整实点（含 5 次错误配对码锁定）。
 
 ## 已知限制
 
-1. **实机状态**。仓库的 2026-11-08 提交记录称：已在真实 Pico W + ST7735S 上完成
-   烧录，时钟与仪表盘双模式连续运行，并通过 RTSP 画面回传核验。该记录是仓库内的
-   实机运行说明，不等同于项目验收结论；本文的宿主测试与渲染图不能替代实机验收。
-2. **RP2040 没有 RTC**。断网时无法得到真实时间，时钟页会停在
-   `--:--:--` 与「时间同步中」；这不是缺陷，是硬件限制。
-3. **城市默认值**。未配置 `CITY_OVERRIDE_ADCODE` 时使用内置默认城市，
-   若与实际位置不符，天气内容会显示别的城市。
-4. **证书校验依赖时间**。`mbedtls_time_source_is_valid()` 为假时固件不会发起
-   HTTPS 请求——1970 年的时间会让所有证书判为「尚未生效」。因此天气必须等
-   NTP 成功之后才会开始刷新。
+1. **RP2040 没有 RTC**。断网时无法得到真实时间，时钟页会停在 `--:--:--` 与「时间同步中」；这不是缺陷，是硬件限制。
+2. **城市默认值**。未配置 `CITY_OVERRIDE_ADCODE` 时使用内置默认城市，若与实际位置不符，天气内容会显示别的城市。
+3. **证书校验依赖时间**。`mbedtls_time_source_is_valid()` 为假时固件不会发起 HTTPS 请求——1970 年的时间会让所有证书判为「尚未生效」。因此高德天气必须等 NTP 成功之后才会开始刷新。
+4. **Flash 凭据可物理读出**。Sector 510 没有硬件加密保护，请把设备部署在可信环境中。
+5. **实机结论的边界**。上表的实机记录覆盖主要交互链路，但不等同于整机验收；24 小时压测与 SoftAP 网页实点完成前，不要把「长期稳定」当作既成事实。
