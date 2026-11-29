@@ -106,7 +106,9 @@ static void st7735s_send_init_sequence(void) {
   static const uint8_t kVdvvrh[] = {0x8a, 0x2a};
   static const uint8_t kVdvvrl[] = {0x8a, 0xee};
   static const uint8_t kPowerControl6[] = {0x0e};
-  static const uint8_t kMadtcl[] = {0xc8};
+  /* MADCTL：屏幕模块已物理倒装 180°，此处不再做 180 度旋转补偿。
+   * 0x08 仅保留 BGR 位——面板子像素排列属性，不随安装方向改变。 */
+  static const uint8_t kMadtcl[] = {0x08};
   static const uint8_t kColmod[] = {0x05};
   static const uint8_t kPositiveGamma[] = {0x02, 0x1c, 0x07, 0x12, 0x37, 0x32,
                                            0x29, 0x2d, 0x29, 0x25, 0x2b, 0x39,
