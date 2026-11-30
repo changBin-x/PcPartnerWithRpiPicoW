@@ -4,8 +4,8 @@
 
 固件当前具备以下能力：
 
-- **5 套界面主题**：`0..4` 依次为 Swiss、TUI、Bento、Scope、HUD，短按 `GP15` 循环切换，约 5 秒去抖后写入 Flash（Sector 511）。
-- **双通道天气**：桌面伴侣经 UDP 推送 Open-Meteo 实况（免 Key），或由固件内置高德 HTTPS 直连。
+- **NOVA 01 单主题**：纯黑底、深炭圆角卡片与霓虹青紫强调色；短按 `GP15` 刷新主题状态，约 5 秒去抖后写入 Flash（Sector 511）。
+- **双通道天气**：桌面伴侣经 UDP 推送 Open-Meteo 实况（免 Key），或由固件通过 ipwho.is + Open-Meteo 免 Key 自主拉取。
 - **免重烧配网**：通过 USB CDC `@PRV` 通道或 SoftAP 热点写入 Wi-Fi 凭据，保存在 Flash Sector 510（`0x101FE000`）。
 
 ## 当前界面
@@ -14,15 +14,15 @@
 
 上图为宿主渲染结果，不是实机照片：真实 UDP 报文字节经「解析 → 状态机 → 渲染」得到左侧仪表盘；再把时间推进到指标超时 3 秒之后，得到右侧时钟页。渲染走与固件相同的内存后端，原始帧缓冲为 128×160、RGB565，这里按 4 倍最近邻放大后拼接。实机运行同一份渲染代码，接线与 SPI 正常时，屏幕内容应与上图一致。
 
-仪表盘读数为 CPU 43%、GPU 0%、RAM 61%；时钟页时间为 2026-11-06 12:34:56，农历丙午年十月初七，天气晴 23°C。其余 4 套主题的渲染由 `tests/pipeline_e2e` 一并覆盖。
+仪表盘读数为 CPU 43%、GPU 0%、RAM 61%；时钟页时间为 2026-11-06 12:34:56，农历丙午年十月初七，天气晴 23°C。双页与配网页的渲染由 `tests/ui_render` 与 `tests/pipeline_e2e` 覆盖。
 
 ## 状态一览
 
 | 项目 | 现状 |
 | --- | --- |
 | 固件版本 | `1.5.0`，Pico W（RP2040）+ FreeRTOS SMP 双核 |
-| 界面主题 | `0..4` 共 5 套：Swiss、TUI、Bento、Scope、HUD |
-| 天气 | 桌面伴侣推送 Open-Meteo + 固件内置高德 HTTPS，双通道 |
+| 界面主题 | NOVA 01（编号 `0`，固件内唯一主题） |
+| 天气 | 桌面伴侣推送 Open-Meteo + 固件通过 ipwho.is + Open-Meteo 免 Key 自主拉取，双通道 |
 | 配网 | USB CDC `@PRV` 与 SoftAP 门户，凭据写入 Sector 510（`0x101FE000`） |
 | 宿主测试 | 21/21 通过（WSL + CMake + CTest，约 0.5–0.7 s） |
 | 实机核验 | 已完成交叉编译、BOOTSEL 烧录与主要链路实测；24 小时压测与 SoftAP 网页实点待验收 |
@@ -35,7 +35,7 @@
 - 时钟页收到新指标：立即切回仪表盘。
 - 仪表盘每 20 ms 取一次快照，只重绘脏区；RAM 超过 90% 时进度条转红。
 - 时钟页在 NTP 未同步时显示「时间同步中」，天气未就绪时显示占位。
-- 短按 `GP15`：按 `0..4` 顺序切换主题，并持久化到 Flash 的主题扇区。
+- 短按 `GP15`：保持 NOVA 01 并持久化到 Flash 的主题扇区。
 - 长按 `GP15` 3 秒：进入 SoftAP 配网模式，屏幕显示热点名与 6 位配对码。
 
 ## 双核分工与交互链路
@@ -49,7 +49,7 @@ Pico W 的无线模块是 CYW43439。pico-sdk 提供了开箱即用的 `pico_cyw
 - **USB CDC 配网通道（`usb_config_link`）**：按行收发 JSON，应答统一带 `@PRV:` 前缀，支持 `info`、`scan`、`set_wifi`、`factory_reset`。
 - **UDP 8765 双通道监听（`udp_listener`）**：两段式分流，指标包交给 `metrics_parser`，SoftAP 配网包交给门户，CTL 控制包（`theme`／`wx`／`probe`）交给 `udp_control`。
 - **心跳回传（`heartbeat`）**：从合法 CTL 报文的源地址学习上位机，每 10 秒单播一条 HBEAT；收到 `probe` 立即回传，实现零配置探活。
-- **时间与服务**：`ntp_service` 对时并推进软时钟，`weather_service` 走 TLS 拉取高德天气，`lunar_service` 以随固件打包的 HKO 表复核农历。
+- **时间与服务**：`ntp_service` 对时并推进软时钟，`weather_service` 先向 ipwho.is 定位、再走 TLS 从 Open-Meteo 拉取天气（免 Key），`lunar_service` 以随固件打包的 HKO 表复核农历。
 - **监督（`supervisor`）**：每秒检查 Wi-Fi、UDP、NTP、天气、UI 与双核心跳共 7 个槽位，全部健康才喂狗，硬件看门狗超时 8000 ms。
 
 ### Core 1：渲染与按键
@@ -73,7 +73,7 @@ Pico W 的无线模块是 CYW43439。pico-sdk 提供了开箱即用的 `pico_cyw
 
 | 功能信号 | Pico W 引脚 | 说明 |
 | --- | --- | --- |
-| 主题按键 | GP15 | 内置上拉，按下接地；短按切换 `0..4` 主题并写入 Flash，长按 3 秒进入配网 |
+| 主题按键 | GP15 | 内置上拉，按下接地；短按保持 NOVA 01 并写入 Flash，长按 3 秒进入配网 |
 
 这套屏幕引脚与归档的 `pico/st7735.py` 驱动一致。初始化命令序列（B1/B2/B3/B4/C0–C5/E0/E1、INVOFF、MADCTL 0x08、COLMOD 0x05、DISPON）逐个字节对齐；屏幕模块需物理倒装 180 度安装，固件不再做 180 度旋转补偿。针对杜邦线手工跳线的物理特性，固件 SPI 时钟选为 10 MHz（大幅降低高频反射与振铃），传输改用同步阻塞式切片轮询，并在每个命令周期与切片数据传输前后强制独立翻转片选 CS 电平，显式复位 ST7735S 内部字节解包状态机，消除异步 DMA 导致的数据相位偏移和彩色横纹花屏。
 
@@ -202,31 +202,27 @@ export FREERTOS_KERNEL_PATH="$HOME/pico-toolchain/FreeRTOS-Kernel"
 
 - **USB CDC**：设备以 USB 串口枚举，桌面伴侣发送 `{"prv":"info"}` 之类的单行 JSON，设备以 `@PRV:` 开头的单行 JSON 应答。
 - **SoftAP**：长按 `GP15` 3 秒进入热点配网，网页端用 6 位配对码校验身份；试连失败会回滚旧凭据，不会把设备锁在离线状态。
-- **天气**：桌面伴侣用 Open-Meteo 取数后以 `wx` 控制包推送，不需要在高德申请 Key。
+- **天气**：固件通过 ipwho.is + Open-Meteo 免 Key 自主拉取；桌面伴侣也可用 Open-Meteo 取数后以 `wx` 控制包推送，两者都不需要天气 Key。
 
 > RP2040 外挂的 QSPI Flash 没有片上加密熔丝，Sector 510 可通过 BOOTSEL 物理读出。请仅在可信环境中部署设备，不要把设备连同敏感网络凭据交给不可信的人。
 
 ### 可选路径：构建期默认值
 
-若你从源码交叉编译，并希望把默认 Wi-Fi 或高德离线天气凭据直接打进固件，在本仓库的 `pico/` 目录按格式创建 `wifi_secrets.py` 与 `weather_secrets.py`：
+若你从源码交叉编译，并希望把默认 Wi-Fi 凭据直接打进固件，在本仓库的 `pico/` 目录按格式创建 `wifi_secrets.py`（固件天气已免 Key，无需天气密钥）：
 
 ```python
 # pico/wifi_secrets.py
 SSID = "你的 2.4 GHz 热点"
 PASSWORD = "口令"
-
-# pico/weather_secrets.py
-AMAP_WEB_KEY = "高德 Web 服务 Key"
-CITY_OVERRIDE_ADCODE = "330200"   # 可选，六位 adcode；留空则用固件内置默认城市
 ```
 
-`build.sh` 会在配置前调用 `../tools/sync_secrets.py`，把它们转换成被 `.gitignore` 忽略的 `include/firmware_secrets.h`。你也可以在 `pico_freertos_firmware/` 下单独执行：
+`build.sh` 会在配置前调用 `../tools/sync_secrets.py`，把 Wi-Fi 凭据转换成被 `.gitignore` 忽略的 `include/firmware_secrets.h`。你也可以在 `pico_freertos_firmware/` 下单独执行：
 
 ```bash
 python3 ../tools/sync_secrets.py
 ```
 
-未配置时的降级行为：SSID 为空 → 设备进入 SoftAP 配网模式，其余任务照常运行；高德 Key 为空 → 跳过 HTTPS 天气，天气行显示占位。两种情况都不会崩溃。
+未配置时的降级行为：SSID 为空 → 设备进入 SoftAP 配网模式，其余任务照常运行。天气由固件自主通过 ipwho.is + Open-Meteo 免 Key 拉取，无需配置天气密钥。
 
 > 不要打开、回显、截图或提交 `firmware_secrets.h` 与 `pico/*_secrets.py`。排查配置问题时，只确认文件是否存在、字段是否有效。
 
@@ -346,7 +342,7 @@ UDP 指标监听已启动：0.0.0.0:8765
 
 RP2040 的 SRAM 共 264 KB，`bss` 占约 197 KB 后仍余约 66 KB，属于充裕的安全余量。Flash 为 2 MB，代码镜像从 `0x10000000` 起只占用约 1 MB，距离倒数第二扇区 Sector 510（`0x101FE000`，Wi-Fi 凭据区）还有约 1 MB 空白；主题数据放在紧随其后的 Sector 511。因此持久化区不会与代码镜像相撞。
 
-字模、农历表与两张根证书以 `const` 数据的形式嵌在 Flash 里（`asset_store`），不占 RAM。
+字模、农历表与根证书以 `const` 数据的形式嵌在 Flash 里（`asset_store`），不占 RAM。
 
 ## 目录结构
 
@@ -355,10 +351,10 @@ pico_freertos_firmware/
 ├── build.sh                     交叉编译入口（同步密钥 → CMake → uf2）
 ├── check_style.sh               clang-format + 80 列行宽闸门
 ├── CMakeLists.txt               pico-sdk + FreeRTOS SMP 工程，资源以 objcopy 嵌入
-├── assets/                      字模、农历表与两张根证书（只读，构建时嵌入）
+├── assets/                      字模、农历表与根证书（只读，构建时嵌入）
 │   ├── font_cn.bin              中文字模
 │   ├── lunar_table.bin          1901–2100 年农历表
-│   ├── amap_root_ca.pem         高德根证书
+│   ├── weather_root_ca.pem      天气 HTTPS 根证书（ISRG Root X2 + GTS Root R4）
 │   └── hko_root_ca.pem          香港天文台根证书
 ├── images/                      README 界面图（宿主渲染，4× 放大）
 ├── include/                     对外契约头文件（系统快照、主题、配网、协议）
@@ -366,7 +362,7 @@ pico_freertos_firmware/
 │   ├── FreeRTOSConfig.h         SMP 双核、96 KB 堆、栈溢出检查
 │   ├── lwipopts.h               NO_SYS=0、PBUF 池、tcpip 线程栈
 │   ├── mbedtls_project_config.h 裁剪到只留 TLS 1.2 client + ECDHE
-│   ├── ui_theme_id.h            5 套主题的枚举与循环顺序
+│   ├── ui_theme_id.h            NOVA 01 单主题枚举
 │   ├── wifi_cred_store.h        Sector 510 凭据布局
 │   ├── softap_portal.h          SoftAP 门户状态机
 │   ├── usb_config_link.h        USB CDC 配网协议
@@ -412,7 +408,7 @@ ctest --test-dir build --output-on-failure
 
 > 测试要在 `pico_freertos_firmware/tests/` 下的构建目录里运行：字模与农历表是按 `../../assets/` 的相对路径读取的，放到 `/tmp` 会直接失败。
 
-本机实测 21/21 通过，总耗时约 0.5 s（不同宿主与磁盘位置通常落在 0.5–0.7 s）。相比旧的 13 项记录，新增覆盖 `udp_control`、`heartbeat`、`wifi_cred_store`、`softap_portal`、`usb_config_link`，并把渲染管线扩到 5 套主题的端到端验收。覆盖范围：
+本机实测 21/21 通过，总耗时约 0.5 s（不同宿主与磁盘位置通常落在 0.5–0.7 s）。相比旧的 13 项记录，新增覆盖 `udp_control`、`heartbeat`、`wifi_cred_store`、`softap_portal`、`usb_config_link`，并把渲染管线扩到 NOVA 01 双页端到端验收。覆盖范围：
 
 | 分组 | 测试 |
 | --- | --- |
@@ -421,7 +417,7 @@ ctest --test-dir build --output-on-failure
 | 网络与服务 | `wifi_manager`、`ntp_service`、`weather_service`、`lunar_service`、`supervisor_monitor` |
 | 配网与持久化 | `wifi_cred_store`、`softap_portal`、`usb_config_link` |
 
-其中 `pipeline_e2e` 是端到端串联测试：把与 PC 端 `pc_metrics.protocol.encode_packet` 输出同格式的真实报文字节喂进「解析 → 状态机 → 渲染」，用内存后端逐主题出帧并以像素断言验收，覆盖 5 套主题的仪表盘，同时验证「指标超时 3 秒自动切到时钟页」这条业务规则。仓库里的预览图就是宿主渲染的 PPM 经 [`../tools/ppm_to_png.py`](../tools/ppm_to_png.py) 转成 PNG 后得到的。
+其中 `pipeline_e2e` 是端到端串联测试：把与 PC 端 `pc_metrics.protocol.encode_packet` 输出同格式的真实报文字节喂进「解析 → 状态机 → 渲染」，用内存后端出帧并以像素断言验收，覆盖 NOVA 01 仪表盘与时钟页，同时验证「指标超时 3 秒自动切到时钟页」这条业务规则。仓库里的预览图就是宿主渲染的 PPM 经 [`../tools/ppm_to_png.py`](../tools/ppm_to_png.py) 转成 PNG 后得到的。
 
 代码风格由 clang-format（Google 风格，80 列）与行宽检查把关：
 
@@ -444,7 +440,7 @@ python3 tools/verify_udp_end_to_end.py
 | 启动与版本 | 真实 Pico W 在 `COM4` 枚举，串口报告 `FW 1.5.0` |
 | USB CDC 配网 | `@PRV` 请求与应答往返正常，可读取设备信息 |
 | 零配置探活 | 主机未配置设备地址时，`probe` 控制包可触发心跳单播回传 |
-| 主题切换 | `0..4` 五套主题逐一切换，画面与配色正确 |
+| 主题渲染 | NOVA 01 仪表盘、时钟页与配网页逐页验收，画面与配色正确 |
 | 时钟与天气 | NTP 对时成功，天气控制包推送后时钟页正确显示 |
 | 断线恢复 | 指标流中断后以 `seq=0` 重新开始，状态机正常恢复仪表盘 |
 | 画面核验 | 经 RTSP 相机回传屏幕画面，与宿主渲染结果一致 |
@@ -454,7 +450,7 @@ python3 tools/verify_udp_end_to_end.py
 ## 已知限制
 
 1. **RP2040 没有 RTC**。断网时无法得到真实时间，时钟页会停在 `--:--:--` 与「时间同步中」；这不是缺陷，是硬件限制。
-2. **城市默认值**。未配置 `CITY_OVERRIDE_ADCODE` 时使用内置默认城市，若与实际位置不符，天气内容会显示别的城市。
-3. **证书校验依赖时间**。`mbedtls_time_source_is_valid()` 为假时固件不会发起 HTTPS 请求——1970 年的时间会让所有证书判为「尚未生效」。因此高德天气必须等 NTP 成功之后才会开始刷新。
+2. **城市定位**。固件按公网 IP 通过 ipwho.is 自动定位城市，定位结果与实际位置不符时天气内容会显示别的城市。
+3. **证书校验依赖时间**。`mbedtls_time_source_is_valid()` 为假时固件不会发起 HTTPS 请求——1970 年的时间会让所有证书判为「尚未生效」。因此天气 HTTPS 校验证书链，仍需等 NTP 时间就绪后才会开始刷新。
 4. **Flash 凭据可物理读出**。Sector 510 没有硬件加密保护，请把设备部署在可信环境中。
 5. **实机结论的边界**。上表的实机记录覆盖主要交互链路，但不等同于整机验收；24 小时压测与 SoftAP 网页实点完成前，不要把「长期稳定」当作既成事实。

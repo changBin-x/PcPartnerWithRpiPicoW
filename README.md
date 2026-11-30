@@ -7,12 +7,12 @@
 **为什么值得用**
 
 - **一眼看到主机负载**：CPU、GPU、RAM 与 ETH RX/TX 常驻屏幕，不用切窗口或开任务管理器。
-- **5 套仪表盘主题随时换**：`0` Swiss 瑞士大字阶、`1` TUI 复古终端、`2` Bento 便当网格、`3` Scope 工业示波、`4` HUD 战术机甲，按键或桌面伴侣热切换。
+- **NOVA 01 单主题视觉**：纯黑底、深炭圆角卡片、霓虹青/紫/蓝强调色，128×160 竖屏双页统一使用同一套设计语言。
 - **主机离线不黑屏**：3 秒没有指标就切到时钟与万年历模式，时间、日期、农历和天气一屏显示。
-- **Windows 配网不用重烧**：USB CDC 或 SoftAP 写入 Wi‑Fi 凭据，断电保留。
+- **配网不用重烧**：Windows / Ubuntu 均可通过 USB CDC 或 SoftAP 写入 Wi‑Fi 凭据，断电保留。
 - **软硬件都在仓库里**：C + FreeRTOS 固件、Python 采集器、Windows 桌面伴侣、3D 打印外壳和宿主仿真。
 
-> **30 秒版**：接好 ST7735S `128×160` 屏幕与 GP15 按键（目标硬件是 Pico W / RP2040，不是 Pico 2 W），烧录 `v1.5.0` 固件；在 Windows 上运行 `python -m companion.app`，用 USB 或 SoftAP 配网。屏幕出现仪表盘即完成。
+> **30 秒版**：接好 ST7735S `128×160` 屏幕与 GP15 按键（目标硬件是 Pico W / RP2040，不是 Pico 2 W），烧录 `v1.5.0` 固件；在 Windows 或 Ubuntu 上运行 `python -m companion.app`（Windows 原生窗口 / Ubuntu 浏览器界面），用 USB 或 SoftAP 配网。屏幕出现仪表盘即完成。
 
 仓库地址：<https://github.com/changBin-x/PcPartnerWithRpiPicoW>
 
@@ -34,8 +34,8 @@
 
 先选一条路径：
 
-- **路径 A**：Windows 10/11，想要托盘常驻、图形控制台、一键配网和免 Key 天气推送。
-- **路径 B**：Jetson Orin / Ubuntu 24.04，或只想跑命令行采集器。
+- **路径 A**：Windows 10/11，想要托盘常驻、原生窗口控制台、一键配网和免 Key 天气推送。
+- **路径 B**：Jetson Orin / Ubuntu 24.04。带图形桌面的 Ubuntu 可直接打开浏览器配置界面；无图形会话时跑命令行采集器。
 
 两条路径都假设 Pico W 已经烧录 `v1.5.0` 固件并接好屏幕。第一次从零开始，先看「硬件、固件与配网」。
 
@@ -61,7 +61,7 @@
 
    凭据写入 RP2040 Flash Sector 510（`0x101FE000`），断电保留；修改 Wi‑Fi 不需要重新编译或烧录固件。
 
-4. 在控制台里选择主题和城市，确认设备在线。窗口关闭后 UI 进程退出，托盘守护继续采集和推送。
+4. 在控制台里确认 NOVA 01 主题和城市，确认设备在线。窗口关闭后 UI 进程退出，托盘守护继续采集和推送。
 
 5. 可选：打包独立运行版或安装程序：
 
@@ -72,7 +72,7 @@
 
    生成 `dist\PcPartnerDesk\PcPartnerDesk.exe`；如果本机已安装 Inno Setup 6 和简体中文语言包，还会生成 `dist\installer\PcPartnerDesk-1.0.0-setup.exe`。安装脚本位于 [installer/pc_partner.iss](installer/pc_partner.iss)。
 
-### 路径 B：Jetson Orin / Ubuntu 24.04 / 纯命令行
+### 路径 B：Jetson Orin / Ubuntu 24.04（图形界面或纯命令行）
 
 1. 安装依赖：
 
@@ -80,17 +80,25 @@
    python3 -m pip install -r requirements-host.txt
    ```
 
-2. 选网卡。编辑 `pc_metrics/config.py`，或用环境变量覆盖：
+2.  Ubuntu 图形桌面下打开配置界面（不需要 pywebview / WebKitGTK）：
 
-   | 配置项 | 默认值 | 说明 |
-   | --- | --- | --- |
-   | `ETHERNET_INTERFACE` | `"以太网"` | 有线网卡名；Windows 默认「以太网」，Orin 启动脚本默认 `enP8p1s0` |
-   | `ETHERNET_IPV4_ADDRESS` | `""` | 可选；同网卡多 IP 或读不到默认网关时显式指定 |
-   | `UDP_PORT` | `8765` | UDP 广播端口 |
-   | `SAMPLE_INTERVAL_SECONDS` | `1.0` | 采样与广播间隔 |
-   | `PICO_CPU_LABEL` / `PICO_GPU_LABEL` / `PICO_RAM_LABEL` | 自动探测 | 可选；覆盖仪表盘身份文案，最长 16 字节可打印 ASCII |
+   ```bash
+   python3 -m companion.app
+   ```
 
-3. 启动：
+   程序会用默认浏览器打开本地配置页；若浏览器未自动打开，终端会打印可手动访问的 URL。此模式把页面与 API 都放在 `127.0.0.1` 的随机端口上，Token 不暴露给页面。SoftAP 配网在 Ubuntu 下通过 `nmcli` 自动切换 Wi‑Fi（需安装 NetworkManager），无无线网卡时界面会提示手动连接；开机自启动写入 XDG `autostart`。纯后台运行仍用 `python3 -m companion.app --no-ui`。托盘在 Linux 上是可选的：缺少 AppIndicator 支持时自动降级为无图标，不影响界面与监控；需要托盘可安装 `gir1.2-ayatanaappindicator3-0.1`。
+
+3. 选网卡。编辑 `pc_metrics/config.py`，或用环境变量覆盖：
+
+   | 配置项                                                 | 默认值     | 说明                                                             |
+   | ------------------------------------------------------ | ---------- | ---------------------------------------------------------------- |
+   | `ETHERNET_INTERFACE`                                   | `"以太网"` | 有线网卡名；Windows 默认「以太网」，Orin 启动脚本默认 `enP8p1s0` |
+   | `ETHERNET_IPV4_ADDRESS`                                | `""`       | 可选；同网卡多 IP 或读不到默认网关时显式指定                     |
+   | `UDP_PORT`                                             | `8765`     | UDP 广播端口                                                     |
+   | `SAMPLE_INTERVAL_SECONDS`                              | `1.0`      | 采样与广播间隔                                                   |
+   | `PICO_CPU_LABEL` / `PICO_GPU_LABEL` / `PICO_RAM_LABEL` | 自动探测   | 可选；覆盖仪表盘身份文案，最长 16 字节可打印 ASCII               |
+
+4. 纯命令行采集器启动：
 
    ```bash
    ./tools/start_metrics.sh
@@ -102,32 +110,32 @@
    powershell -ExecutionPolicy Bypass -File tools/start_metrics.ps1
    ```
 
-4. 终端打印网卡地址、广播目标和采样间隔即成功：
+5. 终端打印网卡地址、广播目标和采样间隔即成功：
 
    ```text
-   有线网卡：enP8p1s0 (192.168.10.14)；UDP 广播：192.168.10.255:8765；采样间隔：1 秒；身份：Orin NX/Orin nvgpu/16G。按 Ctrl+C 停止。
+   有线网卡：enP8p1s0 (192.168.10.5)；UDP 广播：192.168.10.255:8765；采样间隔：1 秒；身份：Orin NX/Orin nvgpu/16G。按 Ctrl+C 停止。
    ```
 
 两个启动脚本的退出码约定一致：`0` 正常退出或 Ctrl+C，`1` 环境不满足，`2` 采集器启动失败。
 
-> 纯命令行路径不包含桌面伴侣，也不会推送 Open-Meteo 天气。如果你不填 `AMAP_WEB_KEY`，天气行会显示占位；需要免 Key 天气请用路径 A。
+> 纯命令行路径不包含桌面伴侣，因此不会有 CTL 天气推送；不过固件自身会通过 ipwho.is + Open-Meteo 免 Key 自主拉取天气，配好 Wi-Fi 后天气行无需任何 Key 即可显示。
 
 ## 硬件、固件与配网
 
 ### 硬件清单与接线
 
-| 屏幕信号 | Pico W 引脚 | 说明 |
-| --- | --- | --- |
-| `SCL / SCK` | `GP18` | SPI0 时钟 |
-| `SDA / MOSI` | `GP19` | SPI0 数据 |
-| `CS` | `GP17` | 片选 |
-| `DC` | `GP21` | 数据 / 命令 |
-| `RST` | `GP20` | 复位 |
-| 按键 | `GP15` | 内部上拉，低有效；另一端接 `GND` |
+| 屏幕信号     | Pico W 引脚 | 说明                             |
+| ------------ | ----------- | -------------------------------- |
+| `SCL / SCK`  | `GP18`      | SPI0 时钟                        |
+| `SDA / MOSI` | `GP19`      | SPI0 数据                        |
+| `CS`         | `GP17`      | 片选                             |
+| `DC`         | `GP21`      | 数据 / 命令                      |
+| `RST`        | `GP20`      | 复位                             |
+| 按键         | `GP15`      | 内部上拉，低有效；另一端接 `GND` |
 
 - 目标硬件是 **Pico W（RP2040）**，不是 Pico 2 W（RP2350）。
 - SPI0，Mode 0（极性 0、相位 0），`10 MHz`，MSB first。屏幕为 `128×160`、RGB565、竖屏。
-- 按键使用 `6×6×9.5 mm` 轻触开关：短按切主题，长按 3 秒进入 SoftAP 配网。
+- 按键使用 `6×6×9.5 mm` 轻触开关：短按刷新 NOVA 01 主题状态，长按 3 秒进入 SoftAP 配网。
 - 屏幕供电与背光按模块标识接线；不同模块的引脚顺序可能不同，接线前先核对丝印。
 
 ### 3D 打印外壳
@@ -136,30 +144,29 @@
 
 ### 环境要求
 
-| 项目 | 要求 | 说明 |
-| --- | --- | --- |
-| 主机系统 | Windows 10/11 64 位，或 Jetson Orin / Ubuntu 24.04 | Windows 用 PowerShell；Linux / Orin 用 bash |
-| Python | 3.10 或更新版本 | 两侧启动脚本都会检查 |
-| 主机依赖 | `psutil`、`pystray`、`pywebview`、`pyserial`、`Pillow` | 见 [requirements-host.txt](requirements-host.txt) |
-| 微控制器 | Raspberry Pi Pico W（RP2040） | 当前固件为 C + FreeRTOS |
-| 显示屏 | ST7735S `128×160` SPI TFT | 接线见上表 |
-| 固件构建（可选） | pico-sdk ≥2.3.1、FreeRTOS-Kernel、`arm-none-eabi-gcc` | 当前 Release 产物由 `12.2.1` 交叉编译 |
-| GPU 采集（可选） | NVIDIA 驱动 + `nvidia-smi` | 缺失时 GPU 显示 `--` |
-| 网络 | 主机有线、Pico Wi‑Fi 位于同一可广播子网 | 访客 Wi‑Fi、客户端隔离、跨 VLAN 会阻断广播 |
-| 打包（可选） | `requirements-build.txt`、Inno Setup 6 | PyInstaller 目录程序与安装包 |
+| 项目             | 要求                                                   | 说明                                              |
+| ---------------- | ------------------------------------------------------ | ------------------------------------------------- |
+| 主机系统         | Windows 10/11 64 位，或 Jetson Orin / Ubuntu 24.04     | Windows 用 PowerShell；Linux / Orin 用 bash       |
+| Python           | 3.10 或更新版本                                        | 两侧启动脚本都会检查                              |
+| 主机依赖         | `psutil`、`pystray`、`pywebview`、`pyserial`、`Pillow` | 见 [requirements-host.txt](requirements-host.txt) |
+| 微控制器         | Raspberry Pi Pico W（RP2040）                          | 当前固件为 C + FreeRTOS                           |
+| 显示屏           | ST7735S `128×160` SPI TFT                              | 接线见上表                                        |
+| 固件构建（可选） | pico-sdk ≥2.3.1、FreeRTOS-Kernel、`arm-none-eabi-gcc`  | 当前 Release 产物由 `12.2.1` 交叉编译             |
+| GPU 采集（可选） | NVIDIA 驱动 + `nvidia-smi`                             | 缺失时 GPU 显示 `--`                              |
+| 网络             | 主机有线、Pico Wi‑Fi 位于同一可广播子网                | 访客 Wi‑Fi、客户端隔离、跨 VLAN 会阻断广播        |
+| 打包（可选）     | `requirements-build.txt`、Inno Setup 6                 | PyInstaller 目录程序与安装包                      |
 
 Pico W 的无线模块仅支持 2.4 GHz 频段；路由器需开启 2.4 GHz，并关闭客户端隔离（AP Isolation）。
 
 ### 可选：本地密钥
 
-如果希望设备自己拉取高德天气，在 `pico/` 下创建两份本地配置（格式见 [pico/README.md](pico/README.md)）：
+若希望把默认 Wi-Fi 凭据打进固件，在 `pico/` 下创建本地配置（格式见 [pico/README.md](pico/README.md)）；固件天气已免 Key，不再需要天气密钥：
 
 - `wifi_secrets.py`：`SSID`、`PASSWORD`。
-- `weather_secrets.py`：`AMAP_WEB_KEY`，可选 `CITY_OVERRIDE_ADCODE`（六位高德 adcode）。
 
-构建时 `tools/sync_secrets.py` 会把它们生成为被 `.gitignore` 忽略的 `firmware_secrets.h`。不要手工编辑该头文件，也不要提交、粘贴或截图任何 `*_secrets.py`。
+构建时 `tools/sync_secrets.py` 会把它生成为被 `.gitignore` 忽略的 `firmware_secrets.h`。不要手工编辑该头文件，也不要提交、粘贴或截图任何 `*_secrets.py`。
 
-天气源有两条：固件内置高德 HTTPS 自主拉取；桌面伴侣通过 `CTL` 推送 Open-Meteo 中文天气。不填 `AMAP_WEB_KEY` 时，可以直接配合桌面伴侣使用免 Key 的 Open-Meteo 推送。HTTPS 请求校验证书链和主机名，使用随固件部署的高德根证书，不提供关闭校验的开关。
+天气源有两条：固件通过 ipwho.is + Open-Meteo 免 Key 自主拉取；桌面伴侣通过 `CTL` 推送 Open-Meteo 中文天气。两者都不需要任何天气 Key。HTTPS 请求校验证书链和主机名，使用随固件部署的天气根证书（`weather_root_ca.pem`，含 ISRG Root X2 与 GTS Root R4），不提供关闭校验的开关。
 
 ### 构建与烧录
 
@@ -174,13 +181,13 @@ cd pico_freertos_firmware
 
 ## 系统架构
 
-| 部分 | 位置 | 职责 |
-| --- | --- | --- |
-| 固件 | `pico_freertos_firmware/` | `v1.5.0`，C + pico-sdk ≥2.3.1 + FreeRTOS SMP 双核。Core 0 负责 Wi‑Fi、UDP 8765 监听（指标与 `CTL` 控制分流）、`HBEAT` 单播回传、NTP 对时、HTTPS 天气 / 农历与 8000 ms 看门狗监督；Core 1 独占 ST7735S `10 MHz` 同步切片局部刷屏，每 20 ms 比对脏区。 |
-| Windows 桌面伴侣 | `companion/` | 双进程分离：托盘守护进程常驻，窗口打开时才拉起 `pywebview` + Edge WebView2。仅绑定 `127.0.0.1` 的随机 Bearer Token HTTP IPC；用临时端口做 UDP 探测 / 控制，不占用设备端 `8765`。 |
-| 命令行采集器 | `pc_metrics/` | Windows 与 Jetson Orin / Ubuntu 24.04 通用，入口 `python -m pc_metrics.host`。 |
-| 3D 打印外壳 | `enclosure/` | `v2 Lite` 两件套，15° 齐平贴面，`44.0 × 68.0 × 63.8 mm`，`38.98 cm³`，0 支撑单盘打印，仅 2 颗 `M2.5×8` 沉头自攻丝。 |
-| 宿主仿真 | `desktop-sim/`、`sim-showcase.html` | 不用硬件，在宿主机调用 C 渲染桥接验证界面排版和主题。 |
+| 部分         | 位置                                | 职责                                                                                                                                                                                                                                                                         |
+| ------------ | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 固件         | `pico_freertos_firmware/`           | `v1.5.0`，C + pico-sdk ≥2.3.1 + FreeRTOS SMP 双核。Core 0 负责 Wi‑Fi、UDP 8765 监听（指标与 `CTL` 控制分流）、`HBEAT` 单播回传、NTP 对时、HTTPS 天气 / 农历与 8000 ms 看门狗监督；Core 1 独占 ST7735S `10 MHz` 同步切片局部刷屏，每 20 ms 比对脏区。                         |
+| 桌面伴侣     | `companion/`                        | Windows 双进程：托盘守护常驻，窗口打开时才拉起 `pywebview` + Edge WebView2；Ubuntu 图形桌面走浏览器界面，不依赖 WebKitGTK。两者共用 USB CDC / SoftAP 配网（Ubuntu 用 `nmcli`）、XDG / 注册表自启动与随机 Token 回环 IPC；用临时端口做 UDP 探测 / 控制，不占用设备端 `8765`。 |
+| 命令行采集器 | `pc_metrics/`                       | Windows 与 Jetson Orin / Ubuntu 24.04 通用，入口 `python -m pc_metrics.host`。                                                                                                                                                                                               |
+| 3D 打印外壳  | `enclosure/`                        | `v2 Lite` 两件套，15° 齐平贴面，`44.0 × 68.0 × 63.8 mm`，`38.98 cm³`，0 支撑单盘打印，仅 2 颗 `M2.5×8` 沉头自攻丝。                                                                                                                                                          |
+| 宿主仿真     | `desktop-sim/`、`sim-showcase.html` | 不用硬件，在宿主机调用 C 渲染桥接验证 NOVA 01 双页排版。                                                                                                                                                                                                                        |
 
 桌面伴侣内置 353 座城市离线库，城市库与固件字库的覆盖关系由测试把关，避免屏幕缺字；它通过 Open-Meteo 免 Key 接口把中文天气推给设备。无界面守护进程的稳态内存实测约 25.9 MB 私有内存、43.3 MB RSS（不超过 45 MB）。它自动按 Windows 默认网关子网选择物理网卡，过滤 Clash / TUN 等虚拟网段，并支持同网卡多 IPv4；例如双 IP + 代理环境下会自动命中网关所在网段。
 
@@ -190,25 +197,21 @@ cd pico_freertos_firmware
 
 ### 主题与按键
 
-| 编号 | 主题 | 版式关键词 |
-| --- | --- | --- |
-| `0` | Swiss 瑞士大字阶 | 大字阶、网格、极简 |
-| `1` | TUI 复古终端 | 字符终端、等宽、复古 |
-| `2` | Bento 便当网格 | 磁贴、分区、高信息密度 |
-| `3` | Scope 工业示波 | 波形、刻度、仪表 |
-| `4` | HUD 战术机甲 | 战术 HUD、边框、警示 |
+| 编号 | 主题     | 版式关键词                                   |
+| ---- | -------- | -------------------------------------------- |
+| `0`  | NOVA 01  | 纯黑底、深炭卡片、环形仪表、发光波浪、霓虹青紫 |
 
 - 短按 GP15：按 `0 → 1 → 2 → 3 → 4 → 0` 循环，立即生效；变更后约 5 秒去抖写入 Sector 511，断电保留。
 - 长按 GP15 3 秒：进入 SoftAP 配网模式，屏幕显示热点名与 6 位配对码。
-- 桌面伴侣也能远程切换主题，和按键共用同一套主题状态。
+- 桌面伴侣只提供 NOVA 01 单主题；旧编号会在固件入口夹紧到 `0`。
 
 ### 显示模式
 
-| 模式 | 触发条件 | 屏幕内容 |
-| --- | --- | --- |
-| 仪表盘 | 最近 3000 ms 内收到有效指标包 | 顶栏状态图标、时间、日期、天气行、CPU / GPU / RAM 卡片与进度条、ETH RX/TX 速率 |
-| 时钟 | 未收到指标，或超过 3000 ms 未更新 | 天气行、大号 UTC+8 时间、日期 / 星期、干支农历 |
-| 配网 | 长按 GP15 或 USB 配网 | 热点名、6 位 OTP、配网状态 |
+| 模式   | 触发条件                          | 屏幕内容                                                                       |
+| ------ | --------------------------------- | ------------------------------------------------------------------------------ |
+| 仪表盘 | 最近 3000 ms 内收到有效指标包     | 顶栏状态图标、时间、日期、天气行、CPU / GPU / RAM 卡片与进度条、ETH RX/TX 速率 |
+| 时钟   | 未收到指标，或超过 3000 ms 未更新 | 天气行、大号 UTC+8 时间、日期 / 星期、干支农历                                 |
+| 配网   | 长按 GP15 或 USB 配网             | 热点名、6 位 OTP、配网状态                                                     |
 
 时间以 UTC+8 显示；NTP 成功前显示 `--:--` 或 `--:--:--` 占位。天气行显示天气现象与摄氏温度；`旧` 前缀表示当前展示的是断网或请求失败前的缓存，没有可用缓存时显示「天气暂不可用」。天气请求在后台任务执行，不阻塞绘屏和指标刷新。
 
@@ -226,15 +229,15 @@ USB CDC 串口不需要特殊波特率，用任意串口终端打开即可；终
 
 ### 常见问题
 
-| 现象 | 排查方向 |
-| --- | --- |
-| Pico 一直显示时钟模式 | 主机与 Pico 不在同一广播域、Pico Wi‑Fi 未连接，或 UDP 8765 被防火墙拦截；确认桌面伴侣选中的物理网卡有默认网关 |
-| 天气行显示「天气暂不可用」 | 没填 `AMAP_WEB_KEY`，且桌面伴侣没有推送 Open-Meteo 天气；也可能是 DNS / TLS / 网络出口问题 |
-| 时间显示 `--:--` 或 `--:--:--` | Pico 未联网或 NTP 请求失败；确认 Wi‑Fi 与 UDP 123 出站未被拦截 |
-| GPU 显示 `--` | 没有 NVIDIA 显卡 / 驱动、`nvidia-smi` 不在 PATH，或 Jetson Orin 返回 `[N/A]`；这是预期行为 |
-| 桌面伴侣找不到设备 | 换一根支持数据传输的 USB 线；确认 VID 为 `0x2E8A`；SoftAP 配网时确认已连接设备热点并输入 6 位 OTP |
-| PowerShell 脚本被策略拦截 | 使用 `powershell -ExecutionPolicy Bypass -File tools/start_metrics.ps1`，或先调整本机执行策略 |
-| 固件构建失败 | 检查 pico-sdk ≥2.3.1、`lib/cyw43-driver` 等子模块、FreeRTOS-Kernel 的 RP2040 port 与 `arm-none-eabi-gcc` |
+| 现象                           | 排查方向                                                                                                         |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| Pico 一直显示时钟模式          | 主机与 Pico 不在同一广播域、Pico Wi‑Fi 未连接，或 UDP 8765 被防火墙拦截；确认桌面伴侣选中的物理网卡有默认网关    |
+| 天气行显示「天气暂不可用」     | Pico 未联网（Wi-Fi 未连接或 NTP 未就绪）、ipwho.is 定位或 Open-Meteo 请求失败；也可能是 DNS / TLS / 网络出口问题 |
+| 时间显示 `--:--` 或 `--:--:--` | Pico 未联网或 NTP 请求失败；确认 Wi‑Fi 与 UDP 123 出站未被拦截                                                   |
+| GPU 显示 `--`                  | 没有 NVIDIA 显卡 / 驱动、`nvidia-smi` 不在 PATH，或 Jetson Orin 返回 `[N/A]`；这是预期行为                       |
+| 桌面伴侣找不到设备             | 换一根支持数据传输的 USB 线；确认 VID 为 `0x2E8A`；SoftAP 配网时确认已连接设备热点并输入 6 位 OTP                |
+| PowerShell 脚本被策略拦截      | 使用 `powershell -ExecutionPolicy Bypass -File tools/start_metrics.ps1`，或先调整本机执行策略                    |
+| 固件构建失败                   | 检查 pico-sdk ≥2.3.1、`lib/cyw43-driver` 等子模块、FreeRTOS-Kernel 的 RP2040 port 与 `arm-none-eabi-gcc`         |
 
 ## 协议与代码常量
 
@@ -242,19 +245,19 @@ USB CDC 串口不需要特殊波特率，用任意串口终端打开即可；终
 
 主机稳态约每秒向所在子网的定向广播地址发送一个 UTF-8 JSON 包，端口 `8765`。字段固定为 11 个，只支持 `v=2`：
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `v` | int | 协议版本，固定为 `2` |
-| `seq` | int | 序号，从 0 递增，仅在发送成功后加一 |
-| `ts` | int | 采样时间，Unix 秒 |
-| `cpu` | number | CPU 使用率 0–100 |
-| `gpu` | number \| null | GPU 使用率 0–100，无数据时为 `null` |
-| `ram` | number | 内存占用率 0–100 |
-| `rx` | number | 有线网卡接收速率，MB/s |
-| `tx` | number | 有线网卡发送速率，MB/s |
-| `cpu_label` | string | CPU 身份短文案，可打印 ASCII，1–16 字节 |
-| `gpu_label` | string | GPU 身份短文案，可打印 ASCII，1–16 字节 |
-| `ram_label` | string | 内存档位短文案（如 `16G`），可打印 ASCII，1–16 字节 |
+| 字段        | 类型           | 说明                                                |
+| ----------- | -------------- | --------------------------------------------------- |
+| `v`         | int            | 协议版本，固定为 `2`                                |
+| `seq`       | int            | 序号，从 0 递增，仅在发送成功后加一                 |
+| `ts`        | int            | 采样时间，Unix 秒                                   |
+| `cpu`       | number         | CPU 使用率 0–100                                    |
+| `gpu`       | number \| null | GPU 使用率 0–100，无数据时为 `null`                 |
+| `ram`       | number         | 内存占用率 0–100                                    |
+| `rx`        | number         | 有线网卡接收速率，MB/s                              |
+| `tx`        | number         | 有线网卡发送速率，MB/s                              |
+| `cpu_label` | string         | CPU 身份短文案，可打印 ASCII，1–16 字节             |
+| `gpu_label` | string         | GPU 身份短文案，可打印 ASCII，1–16 字节             |
+| `ram_label` | string         | 内存档位短文案（如 `16G`），可打印 ASCII，1–16 字节 |
 
 示例：
 
@@ -271,7 +274,7 @@ USB CDC 串口不需要特殊波特率，用任意串口终端打开即可；终
 设备在 UDP `8765` 上同时解析两类包：
 
 - 指标包：`v=2` JSON，字段见上表。
-- 控制包 `CTL`：例如 `{"c":"theme","id":2}` 切换主题，`{"c":"wx","city":"扬州","wt":"晴","t":23,"ts":1793713669}` 推送天气，`{"c":"probe"}` 探活。
+- 控制包 `CTL`：例如 `{"c":"theme","id":0}` 确认 NOVA 01 主题，`{"c":"wx","city":"扬州","wt":"晴","t":23,"ts":1793713669}` 推送天气，`{"c":"probe"}` 探活。
 
 设备通过 `HBEAT` 单播回伴侣的临时源端口，例如：
 
@@ -286,22 +289,22 @@ USB CDC 串口不需要特殊波特率，用任意串口终端打开即可；终
 - 指标与控制都是局域网明文 UDP，没有认证或加密；同一广播域内的主机可以伪造指标包或控制包。只在你信任的内网使用。
 - 桌面伴侣的 HTTP IPC 只绑定 `127.0.0.1`，端口随机，每次启动生成随机 Bearer Token；不对局域网开放。
 - Wi‑Fi 凭据保存在 RP2040 Flash Sector 510（`0x101FE000`）。RP2040 外挂 QSPI 没有片上加密熔丝，能通过 BOOTSEL 物理读出；只在可信环境部署设备。
-- 天气 Key 会随 TLS 请求发送并写入设备存储，设备持有者可能提取；建议使用独立 Key 并限制配额。
+- 固件天气通过 ipwho.is + Open-Meteo 免 Key 拉取，不持有天气密钥，也无需为天气配置任何 Key。
 
 ### 代码内常量
 
-| 常量 | 值 | 位置 |
-| --- | --- | --- |
-| UDP 广播端口 | `8765` | `pc_metrics/config.py`、`pico_freertos_firmware/src/network/udp_listener.c` |
-| 指标包上限 | `512` 字节 | `pc_metrics/protocol.py`、`pico_freertos_firmware/include/metrics_parser.h` |
-| 离线判定 | `3000 ms` | `pico_freertos_firmware/src/state/system_state.c` |
-| UI 渲染周期 | `20 ms` | `pico_freertos_firmware/src/display/ui_render.c` |
-| 看门狗超时 | `8000 ms`（RP2040 上限 `8388 ms`） | `pico_freertos_firmware/include/supervisor.h`、`pico_freertos_firmware/src/app/supervisor.c` |
-| 天气刷新 | 30 分钟 | `pico_freertos_firmware/src/services/weather_service.c` |
-| 天气失败退避 | 1/5/15/30 分钟 | `pico_freertos_firmware/src/services/weather_service.c` |
-| NTP 重校间隔 | 6 小时 | `pico_freertos_firmware/src/services/ntp_service.c` |
-| Wi‑Fi 重连间隔 | 1/3/10/30 秒 | `pico_freertos_firmware/src/network/wifi_manager.c` |
-| 农历本地表范围 | 1901–2100 | `pico_freertos_firmware/assets/lunar_table.bin`、`tools/build_lunar_table.py` |
+| 常量           | 值                                 | 位置                                                                                         |
+| -------------- | ---------------------------------- | -------------------------------------------------------------------------------------------- |
+| UDP 广播端口   | `8765`                             | `pc_metrics/config.py`、`pico_freertos_firmware/src/network/udp_listener.c`                  |
+| 指标包上限     | `512` 字节                         | `pc_metrics/protocol.py`、`pico_freertos_firmware/include/metrics_parser.h`                  |
+| 离线判定       | `3000 ms`                          | `pico_freertos_firmware/src/state/system_state.c`                                            |
+| UI 渲染周期    | `20 ms`                            | `pico_freertos_firmware/src/display/ui_render.c`                                             |
+| 看门狗超时     | `8000 ms`（RP2040 上限 `8388 ms`） | `pico_freertos_firmware/include/supervisor.h`、`pico_freertos_firmware/src/app/supervisor.c` |
+| 天气刷新       | 30 分钟                            | `pico_freertos_firmware/src/services/weather_service.c`                                      |
+| 天气失败退避   | 1/5/15/30 分钟                     | `pico_freertos_firmware/src/services/weather_service.c`                                      |
+| NTP 重校间隔   | 6 小时                             | `pico_freertos_firmware/src/services/ntp_service.c`                                          |
+| Wi‑Fi 重连间隔 | 1/3/10/30 秒                       | `pico_freertos_firmware/src/network/wifi_manager.c`                                          |
+| 农历本地表范围 | 1901–2100                          | `pico_freertos_firmware/assets/lunar_table.bin`、`tools/build_lunar_table.py`                |
 
 以上常量以对应源文件为准；修改 Pico 端常量后需要重新部署固件。
 
@@ -309,8 +312,9 @@ USB CDC 串口不需要特殊波特率，用任意串口终端打开即可；终
 
 ```text
 pc_partner/
-├─ companion/               # Windows 桌面伴侣
-│  ├─ app.py                # 双进程入口、IPC 路由、pywebview 桥接
+├─ companion/               # Windows / Ubuntu 桌面伴侣
+│  ├─ app.py                # 守护进程入口、IPC 路由、pywebview 桥接
+│  ├─ browser_ui.py         # Ubuntu 浏览器界面与 IPC 代理
 │  ├─ tray.py               # 托盘与在线状态
 │  ├─ ipc.py                # 127.0.0.1 随机 Bearer Token HTTP IPC
 │  ├─ device_link.py        # USB CDC / SoftAP / UDP 探测与控制
@@ -382,7 +386,7 @@ pwsh -NoProfile -File desktop-sim/build_sim.ps1
 python desktop-sim/pico_sim.py
 ```
 
-或双击 `desktop-sim/start_sim.bat`。仿真器用固件原始 C 源码编译渲染桥接，不需要 Pico；`T` 切主题、`F` 暂停 / 恢复指标、`1..5` 直选主题、`Esc` 退出。`sim-showcase.html` 是离线可看的仿真报告。
+或双击 `desktop-sim/start_sim.bat`。仿真器用固件原始 C 源码编译渲染桥接，不需要 Pico；`T` 回到 NOVA 01、`F` 暂停 / 恢复指标、`1` 直选 NOVA 01、`Esc` 退出。`sim-showcase.html` 是离线可看的仿真报告。
 
 ### 重新生成资源
 
@@ -398,16 +402,16 @@ python tools/build_lunar_table.py
 
 以下为 2026-11-29 核对的本仓库验证状态：
 
-| 项目 | 结果 |
-| --- | --- |
-| Python 宿主测试 | 242/242 通过（`python -m unittest discover -s tests`） |
-| Python 静态检查 | `pyflakes`、`compileall` 通过 |
-| 前端语法 | `node --check companion/webui/app.js` 通过 |
-| C 固件宿主测试 | WSL 21/21 通过 |
-| 无界面守护进程内存 | 私有约 25.9 MB、RSS 约 43.3 MB（不超过 45 MB） |
-| ARM Release 构建 | `arm-none-eabi-gcc 12.2.1`，`.uf2` 2,094,080 字节 |
-| 实机链路 | Windows + Pico W `COM4`（`v1.5.0`）+ ST7735S（RTSP 相机实拍）：BOOTSEL 烧录、多 IP 物理网卡 + 代理 TUN 自动选网、USB CDC `@PRV` 查询、UDP 零配置探活、`0..4` 五套主题实时切换、时钟模式 + Open-Meteo 天气推送（「扬州」）、停发超过 3 秒后新起点 `seq=0` 恢复仪表盘 |
-| 待补验证 | Inno Setup 6 安装包 `.exe` 实包构建、物理设备 SoftAP 网页配网全点击流、24 小时连续运行 / 看门狗超时复位长时间压测 |
+| 项目               | 结果                                                                                                                                                                                                                                                                |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Python 宿主测试    | 251/251 通过（`python -m unittest discover -s tests`）                                                                                                                                                                                                              |
+| Python 静态检查    | `pyflakes`、`compileall` 通过                                                                                                                                                                                                                                       |
+| 前端语法           | `node --check companion/webui/app.js` 通过                                                                                                                                                                                                                          |
+| C 固件宿主测试     | WSL 21/21 通过                                                                                                                                                                                                                                                      |
+| 无界面守护进程内存 | 私有约 25.9 MB、RSS 约 43.3 MB（不超过 45 MB）                                                                                                                                                                                                                      |
+| ARM Release 构建   | `arm-none-eabi-gcc 12.2.1`，`.uf2` 2,094,080 字节                                                                                                                                                                                                                   |
+| 实机链路           | Windows + Pico W `COM4`（`v1.5.0`）+ ST7735S（RTSP 相机实拍）：BOOTSEL 烧录、多 IP 物理网卡 + 代理 TUN 自动选网、USB CDC `@PRV` 查询、UDP 零配置探活、NOVA 01 双页实时渲染、时钟模式 + Open-Meteo 天气推送（「扬州」）、停发超过 3 秒后新起点 `seq=0` 恢复仪表盘 |
+| 待补验证           | Inno Setup 6 安装包 `.exe` 实包构建、物理设备 SoftAP 网页配网全点击流、24 小时连续运行 / 看门狗超时复位长时间压测                                                                                                                                                   |
 
 ## 已知限制
 
@@ -418,7 +422,7 @@ python tools/build_lunar_table.py
 - **HKO 在线复核的证书问题**：农历优先使用随固件部署的 1901–2100 年 HKO 本地逐日表，离线可用；早期在线复核曾遇到中间 CA 被撤销，失败会自动降级本地表并打印 `HKO err`，显示仍以本地表为准。
 - **DNS 没有代码级超时**：天气、农历和 NTP 的连接与读写有超时，但 `getaddrinfo` 本身没有代码级超时。极端情况下后台任务可能长时间不返回；绘屏和指标主循环不受影响。NTP 的 DNS 若挂起超过 8000 ms，看门狗会复位设备并按正常启动流程重试。
 - **明文广播**：指标和控制包是局域网明文 UDP，没有认证或加密；只用于可信内网。
-- **天气 Key 可被提取**：Key 会写入设备存储，设备持有者可能读取；建议使用独立 Key 并限制配额。
+- **天气拉取免 Key**：固件通过 ipwho.is + Open-Meteo 自主拉取天气，不持有天气密钥；但仍需联网并等待 NTP 校时以校验证书链。
 - **长时间稳定性待补测**：24 小时连续运行、看门狗超时复位长时间压测仍需在真实设备上确认。
 
 ## 许可证
@@ -427,7 +431,5 @@ python tools/build_lunar_table.py
 
 ## 参考资料
 
-- [高德开放平台 Web 服务](https://lbs.amap.com/api/webservice/summary)
-- [高德天气查询](https://lbs.amap.com/api/webservice/guide/api/weatherinfo)
 - [Open-Meteo 天气 API](https://open-meteo.com/)
 - [香港天文台开放数据](https://www.hko.gov.hk/sc/abouthko/opendata_intro.htm)
