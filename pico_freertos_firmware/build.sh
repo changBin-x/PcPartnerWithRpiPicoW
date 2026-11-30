@@ -68,7 +68,8 @@ elf_path="${build_dir}/pico_status_screen.elf"
 uf2_path="${build_dir}/pico_status_screen.uf2"
 [[ -f "${elf_path}" ]] || die "没有生成 elf：${elf_path}"
 
-if [[ ! -f "${uf2_path}" ]]; then
+# ELF 比 UF2 新（或 UF2 不存在）时必须重新转换，否则烧录的会是旧固件。
+if [[ ! -f "${uf2_path}" || "${elf_path}" -nt "${uf2_path}" ]]; then
   elf2uf2="${script_dir}/../tools/elf2uf2.py"
   [[ -f "${elf2uf2}" ]] || die "没有 uf2，且找不到转换脚本：${elf2uf2}"
   python3 "${elf2uf2}" "${elf_path}" "${uf2_path}"
