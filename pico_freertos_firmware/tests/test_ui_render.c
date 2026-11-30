@@ -131,9 +131,18 @@ static void test_dashboard_uses_nova_accents(void) {
   const UiThemePalette* palette = ui_theme_get(snap.theme_id);
   CHECK(count_color(palette->surface) > 500);
   CHECK(count_color(palette->line) > 100);
-  CHECK(count_color(palette->accent) > 30);   /* CPU 弧 + 波浪 + UP */
+  CHECK(count_color(palette->accent) > 30);   /* CPU 弧 + 分段条 + UP */
   CHECK(count_color(palette->accent_2) > 20); /* RAM 弧 + 分段条 + DOWN */
   CHECK(count_color(palette->warn) == 0);     /* GPU 无效时不画亮蓝 */
+
+  /* CPU 分段进度条区域：高负载点亮的青色像素应明显多于 0%。 */
+  snap.metrics.cpu = 0.0f;
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  const int cpu_bar_zero = count_ink(37, 34, 85, 8, palette->surface_hi);
+  snap.metrics.cpu = 85.0f;
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  const int cpu_bar_high = count_ink(37, 34, 85, 8, palette->surface_hi);
+  CHECK(cpu_bar_high > cpu_bar_zero + 100);
 
   snap.metrics.gpu = 72.0f;
   snap.metrics.gpu_valid = true;

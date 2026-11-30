@@ -248,44 +248,6 @@ static const char* metric_label(const char* value, const char* fallback) {
   return (value != NULL && value[0] != '\0') ? value : fallback;
 }
 
-/** @brief 从环形历史取第 sample_idx 新的采样（0 = 最新）。 */
-static uint8_t history_nth(const uint8_t* history, uint8_t next,
-                           int sample_idx) {
-  const int slot =
-      (next - 1 - sample_idx + kMetricHistorySlots * 2) % kMetricHistorySlots;
-  return history[slot];
-}
-
-/** @brief 无历史时的平滑占位波（0..100）。 */
-static const uint8_t kPlaceholderWave[12] = {28, 34, 40, 46, 50, 46,
-                                             40, 34, 28, 32, 36, 32};
-
-/**
- * @brief 取 12 个趋势采样；历史不足时退回占位波。
- *
- * @return 写入 `out` 的采样个数（固定为 12）。
- */
-static int collect_wave(const uint8_t* history, uint8_t next, bool valid,
-                        uint8_t* out) {
-  int drawn = 0;
-  if (valid) {
-    for (int i = 0; i < 12; ++i) {
-      const uint8_t sample = history_nth(history, next, 2 + (11 - i) * 2);
-      if (sample == kMetricHistoryInvalid) {
-        continue;
-      }
-      out[drawn++] = sample;
-    }
-  }
-  if (drawn < 2) {
-    for (int i = 0; i < 12; ++i) {
-      out[i] = kPlaceholderWave[i];
-    }
-    return 12;
-  }
-  return drawn;
-}
-
 /** @brief 12 段分段进度条；未激活段使用 surface_hi。 */
 static void segment_bar(const UiSurface* surface, int x, int y, int w, int h,
                         int percent, uint16_t on, uint16_t off) {
@@ -389,7 +351,7 @@ static void nova01_page_a(const UiSurface* surface, const SystemSnapshot* snap,
   text_at(surface, 64, 5, 8, online ? p->accent_2 : p->dim, p->bg, rate);
   wifi_bars(surface, 112, 5, live);
 
-  /* CPU 卡片。 */
+  /* CPU 卡片；分段进度条与 RAM/GPU 卡片视觉对齐。 */
   gfx_round_card(surface, 3, 20, 122, 44, 6, p->surface, p->line);
   const int cpu_pct = online ? (int)(snap->metrics.cpu + 0.5f) : 0;
   gfx_arc_gauge(surface, 20, 42, 14, 3, cpu_pct, p->accent, p->line);
@@ -397,11 +359,11 @@ static void nova01_page_a(const UiSurface* surface, const SystemSnapshot* snap,
   snprintf(text, sizeof text, "%s%%", value);
   text_center_at(surface, 20, 38, 8, p->fg, p->surface, text);
   text_fit(surface, 37, 23, 8, 121, p->muted, p->surface, "CPU");
-  uint8_t wave[12];
-  const int wave_count = collect_wave(snap->cpu_history, snap->history_next,
-                                      snap->history_valid, wave);
-  gfx_wave_graph(surface, 37, 33, 85, 26, wave, wave_count, p->accent,
-                 p->surface);
+  segment_bar(surface, 37, 34, 85, 8, cpu_pct, p->accent, p->surface_hi);
+  snprintf(text, sizeof text, "占用 %s%%", value);
+  text_fit(surface, 37, 47, 8, 90, p->dim, p->surface, text);
+  text_right(surface, 121, 47, 8, p->dim, p->surface,
+             metric_label(snap->metrics.cpu_label, "CPU"));
 
   /* RAM 卡片；超过 90% 时弧与分段条切到告警橙红。 */
   gfx_round_card(surface, 3, 67, 122, 44, 6, p->surface, p->line);
