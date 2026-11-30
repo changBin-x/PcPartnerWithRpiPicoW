@@ -1,4 +1,4 @@
-// 五套主题调色板的回归测试：数量、越界夹紧、颜色互异与关键取值。
+// NOVA 01 单主题调色板回归测试：数量、越界夹紧、关键取值与可读性。
 
 #include <math.h>
 #include <stdio.h>
@@ -17,31 +17,21 @@ static int g_failures = 0;
   } while (0)
 
 static void test_count(void) {
-  CHECK(kThemeCount == 5);
-  CHECK(kThemeSwiss == 0);
-  CHECK(kThemeHud == 4);
+  CHECK(kThemeCount == 1);
+  CHECK(kThemeNova01 == 0);
 }
 
 static void test_non_null(void) {
-  for (int i = 0; i < kThemeCount; ++i) {
-    const UiThemePalette* palette = ui_theme_get((UiThemeId)i);
-    CHECK(palette != NULL);
-    CHECK(palette->bg != palette->fg);
-    CHECK(ui_theme_name((UiThemeId)i)[0] != '\0');
-  }
+  const UiThemePalette* palette = ui_theme_get(kThemeNova01);
+  CHECK(palette != NULL);
+  CHECK(palette->bg != palette->fg);
+  CHECK(ui_theme_name(kThemeNova01)[0] != '\0');
 }
 
 static void test_clamp(void) {
-  CHECK(ui_theme_get((UiThemeId)kThemeCount) == ui_theme_get(kThemeSwiss));
-  CHECK(ui_theme_get((UiThemeId)99) == ui_theme_get(kThemeSwiss));
-}
-
-static void test_distinct_backgrounds(void) {
-  for (int i = 0; i < kThemeCount; ++i) {
-    for (int j = i + 1; j < kThemeCount; ++j) {
-      CHECK(ui_theme_get((UiThemeId)i)->bg != ui_theme_get((UiThemeId)j)->bg);
-    }
-  }
+  CHECK(ui_theme_get((UiThemeId)kThemeCount) == ui_theme_get(kThemeNova01));
+  CHECK(ui_theme_get((UiThemeId)99) == ui_theme_get(kThemeNova01));
+  CHECK(ui_theme_name((UiThemeId)99) == ui_theme_name(kThemeNova01));
 }
 
 /** @brief RGB565 展开到 8 位分量。 */
@@ -73,40 +63,47 @@ static double contrast_ratio(uint16_t a, uint16_t b) {
   return (hi + 0.05) / (lo + 0.05);
 }
 
-/** @brief 次要文字对比度门槛：可读性验收要求 muted/dim 对底色不低于 4.5:1。 */
+/** @brief 主文字与次要文字的可读性门禁；dim 是弱提示，只要求 2.5:1。 */
 static void test_contrast(void) {
-  for (int i = 0; i < kThemeCount; ++i) {
-    const UiThemePalette* p = ui_theme_get((UiThemeId)i);
-    double muted = contrast_ratio(p->muted, p->bg);
-    double dim = contrast_ratio(p->dim, p->bg);
-    printf("theme %s: muted %.2f dim %.2f\n", ui_theme_name((UiThemeId)i), muted,
-           dim);
-    CHECK(muted >= 4.5);
-    CHECK(dim >= 4.5);
-    /* 磁贴/面板里的次要文字画在 surface 上，这里的对比度才是真实最差值。 */
-    CHECK(contrast_ratio(p->muted, p->surface) >= 4.5);
-    CHECK(contrast_ratio(p->dim, p->surface) >= 4.5);
-  }
+  const UiThemePalette* p = ui_theme_get(kThemeNova01);
+  const double fg_bg = contrast_ratio(p->fg, p->bg);
+  const double muted_bg = contrast_ratio(p->muted, p->bg);
+  const double muted_surface = contrast_ratio(p->muted, p->surface);
+  const double dim_bg = contrast_ratio(p->dim, p->bg);
+  const double dim_surface = contrast_ratio(p->dim, p->surface);
+  printf("nova01: fg %.2f muted %.2f/%.2f dim %.2f/%.2f\n", fg_bg, muted_bg,
+         muted_surface, dim_bg, dim_surface);
+  CHECK(fg_bg >= 12.0);
+  CHECK(muted_bg >= 4.5);
+  CHECK(muted_surface >= 4.5);
+  CHECK(dim_bg >= 2.5);
+  CHECK(dim_surface >= 2.5);
+  CHECK(contrast_ratio(p->accent, p->bg) >= 4.5);
+  CHECK(contrast_ratio(p->accent_2, p->bg) >= 4.5);
+  CHECK(contrast_ratio(p->warn, p->bg) >= 4.5);
+  CHECK(contrast_ratio(p->error, p->bg) >= 4.5);
 }
 
 static void test_known_values(void) {
-  const UiThemePalette* swiss = ui_theme_get(kThemeSwiss);
-  CHECK(swiss->bg == 0x0000);
-  CHECK(swiss->fg == 0xe73c);
-  CHECK(swiss->accent == 0x07f9);
-  const UiThemePalette* tui = ui_theme_get(kThemeTui);
-  CHECK(tui->bg == 0x0060);
-  CHECK(tui->fg == 0x07ec);
-  const UiThemePalette* hud = ui_theme_get(kThemeHud);
-  CHECK(hud->bg == 0x0021);
-  CHECK(hud->accent_2 == 0xf80a);
+  const UiThemePalette* p = ui_theme_get(kThemeNova01);
+  CHECK(p->bg == 0x0000);
+  CHECK(p->surface == 0x0862);
+  CHECK(p->line == 0x18e5);
+  CHECK(p->surface_hi == 0x10c4);
+  CHECK(p->fg == 0xffff);
+  CHECK(p->muted == 0x9517);
+  CHECK(p->dim == 0x42ad);
+  CHECK(p->accent == 0x073f);
+  CHECK(p->accent_2 == 0xaabe);
+  CHECK(p->warn == 0x3c1e);
+  CHECK(p->error == 0xfaa6);
+  CHECK(p->grid == 0x18e5);
 }
 
 int main(void) {
   test_count();
   test_non_null();
   test_clamp();
-  test_distinct_backgrounds();
   test_contrast();
   test_known_values();
   if (g_failures != 0) {

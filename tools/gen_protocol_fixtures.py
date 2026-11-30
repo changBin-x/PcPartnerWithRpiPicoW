@@ -330,7 +330,7 @@ def ctl_cases():
             "合法 theme 切换",
             1,
             CTL_THEME,
-            _dump_ctl({"c": "theme", "id": 2}),
+            _dump_ctl({"c": "theme", "id": 0}),
         ),
         (
             "合法 wx 负浮点四舍五入与十六进制相邻文本",
@@ -505,7 +505,7 @@ def ctl_cases():
 def hbeat_sample():
     """构造 HBEAT 心跳标准样例 JSON 字节串。"""
     return _dump_ctl(
-        {"hb": 1, "th": 2, "fw": "1.5.0", "rssi": -58, "mode": 1}
+        {"hb": 1, "th": 0, "fw": "1.5.0", "rssi": -58, "mode": 1}
     )
 
 

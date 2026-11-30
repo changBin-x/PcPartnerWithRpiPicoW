@@ -48,7 +48,7 @@ typedef struct {
 } UdpCtlCase;
 
 static const UdpCtlCase kUdpCtlCases[] = {
-    {"合法 theme 切换", 1, 1, "{\"c\":\"theme\",\"id\":2}", 20},
+    {"合法 theme 切换", 1, 1, "{\"c\":\"theme\",\"id\":0}", 20},
     {"合法 wx 负浮点四舍五入与十六进制相邻文本", 1, 2, "{\"c\":\"wx\",\"t\":-2.6,\"wt\":\"\351\233\276A\",\"city\":\"\346\211\254\345\267\236\",\"ts\":1764000000}", 63},
     {"合法 wx 温度下界 -80", 1, 2, "{\"c\":\"wx\",\"t\":-80,\"wt\":\"\345\206\260\",\"city\":\"\346\274\240\346\262\263\",\"ts\":1}", 52},
     {"合法 wx 温度上界 70", 1, 2, "{\"c\":\"wx\",\"t\":70,\"wt\":\"\351\205\267\347\203\255\",\"city\":\"\345\220\220\351\262\201\347\225\252\",\"ts\":4294967295}", 66},
@@ -72,6 +72,6 @@ static const UdpCtlCase kUdpCtlCases[] = {
 static const unsigned int kUdpCtlCaseCount =
     sizeof(kUdpCtlCases) / sizeof(kUdpCtlCases[0]);
 
-static const char kHbeatSampleJson[] = "{\"hb\":1,\"th\":2,\"fw\":\"1.5.0\",\"rssi\":-58,\"mode\":1}";
+static const char kHbeatSampleJson[] = "{\"hb\":1,\"th\":0,\"fw\":\"1.5.0\",\"rssi\":-58,\"mode\":1}";
 
 #endif /* PICO_FREERTOS_FIRMWARE_TESTS_GENERATED_UDP_PACKETS_DATA_H_ */

@@ -41,7 +41,7 @@ from companion.weather import WeatherSnapshot
 
 def _hbeat(**overrides):
     """构造一条合法的 HBEAT JSON 字节串，允许按需覆盖字段。"""
-    payload = {"hb": 1, "th": 2, "fw": "1.5.0", "rssi": -58, "mode": 1}
+    payload = {"hb": 1, "th": 0, "fw": "1.5.0", "rssi": -58, "mode": 1}
     payload.update(overrides)
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
@@ -386,17 +386,17 @@ class DeviceLinkTests(unittest.TestCase):
 
         status = self.link.status()
         self.assertTrue(status.online)
-        self.assertEqual(status.theme_id, 2)
+        self.assertEqual(status.theme_id, 0)
         self.assertEqual(status.fw, "1.5.0")
         self.assertEqual(status.ip, "192.168.1.50")
         self.assertEqual(status.mode, 1)
         self.assertEqual(status.rssi, -58)
         self.assertGreater(status.last_seen_at, 0.0)
 
-        self.link.send_theme(4)
+        self.link.send_theme(0)
         self.assertEqual(
             sock.sent[-1],
-            (b'{"c":"theme","id":4}', ("192.168.1.50", DEVICE_UDP_PORT)),
+            (b'{"c":"theme","id":0}', ("192.168.1.50", DEVICE_UDP_PORT)),
         )
 
         self.link.send_weather(_weather_snapshot())
@@ -438,7 +438,7 @@ class DeviceLinkTests(unittest.TestCase):
         self.assertLessEqual(len(wx_sent["city"].encode("utf-8")), 24)
         self.assertLessEqual(len(wx_sent["wt"].encode("utf-8")), 24)
 
-        for invalid in (9, -1, True, "2", 1.5):
+        for invalid in (1, 9, -1, True, "2", 1.5):
             with self.subTest(theme=invalid):
                 with self.assertRaises(ValueError):
                     self.link.send_theme(invalid)
@@ -456,9 +456,9 @@ class DeviceLinkTests(unittest.TestCase):
 
     def test_device_status_is_frozen(self):
         """DeviceStatus 不可变：写字段必须抛 FrozenInstanceError。"""
-        status = DeviceStatus(online=True, theme_id=3)
+        status = DeviceStatus(online=True, theme_id=0)
         with self.assertRaises(FrozenInstanceError):
-            status.theme_id = 4
+            status.theme_id = 1
 
     def test_probe_ignores_stale_cached_online_and_waits_for_fresh_hbeat(self):
         """缓存在线不得冒充探测成功；只有探测后到达的新心跳才算数。"""
@@ -471,11 +471,11 @@ class DeviceLinkTests(unittest.TestCase):
         self.assertGreaterEqual(time.monotonic() - started, 0.1)
 
         self.sock.respond_to_probe = True
-        self.sock.probe_reply = _hbeat(fw="1.6.0", th=3)
+        self.sock.probe_reply = _hbeat(fw="1.6.0", th=0)
         self.assertTrue(self.link.probe(timeout_s=0.3))
         status = self.link.status()
         self.assertEqual(status.fw, "1.6.0")
-        self.assertEqual(status.theme_id, 3)
+        self.assertEqual(status.theme_id, 0)
 
     def test_listener_sends_periodic_probe_keepalive(self):
         """监听线程启动即发 probe，并按 keepalive_interval_s 再次发送。"""
@@ -653,7 +653,7 @@ class DeviceLinkTests(unittest.TestCase):
                 self.assertFalse(self.link._handle_datagram(payload, addr))
 
         self.assertTrue(self.link._handle_datagram(_hbeat(), addr))
-        self.assertEqual(self.link.status().theme_id, 2)
+        self.assertEqual(self.link.status().theme_id, 0)
 
         self.assertTrue(
             self.link._handle_datagram(
@@ -661,13 +661,13 @@ class DeviceLinkTests(unittest.TestCase):
             )
         )
         status = self.link.status()
-        self.assertEqual(status.theme_id, 2)
+        self.assertEqual(status.theme_id, 0)
         self.assertEqual(status.mode, 1)
         self.assertEqual(status.rssi, -58)
         self.assertEqual(status.fw, "1.5.0")
 
         self.assertTrue(self.link._handle_datagram(_hbeat(th=True), addr))
-        self.assertEqual(self.link.status().theme_id, 2)
+        self.assertEqual(self.link.status().theme_id, 0)
 
     def test_status_expires_after_ttl(self):
         """最后心跳超过 25 秒后，status() 必须自行判定离线。"""
@@ -700,7 +700,7 @@ class DeviceLinkTests(unittest.TestCase):
             try:
                 barrier.wait(timeout=2.0)
                 if index % 2:
-                    self.link.send_theme(index % 5)
+                    self.link.send_theme(0)
                 else:
                     self.link.send_weather(_weather_snapshot())
             except Exception as exc:  # 测试线程需收集所有异常供主线程断言。
@@ -725,7 +725,7 @@ class DeviceLinkTests(unittest.TestCase):
         """发送失败向上抛出 OSError，但套接字仍归 DeviceLink 所有。"""
         self.sock.fail_send = True
         with self.assertRaises(OSError):
-            self.link.send_theme(1)
+            self.link.send_theme(0)
         self.assertFalse(self.sock.closed)
         self.link.close()
         self.assertTrue(self.sock.closed)

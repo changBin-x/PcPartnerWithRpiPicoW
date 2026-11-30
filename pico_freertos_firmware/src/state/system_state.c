@@ -73,7 +73,7 @@ void system_state_init(void) {
   STATE_LOCK();
   memset(&s_global_snapshot, 0, sizeof(s_global_snapshot));
   s_global_snapshot.ui_mode = kUiModeClock;
-  s_global_snapshot.theme_id = kThemeSwiss;
+  s_global_snapshot.theme_id = kThemeNova01;
   s_global_snapshot.pc_online = false;
   s_global_snapshot.wifi_connected = false;
   memset(s_global_snapshot.cpu_history, kMetricHistoryInvalid,
@@ -156,7 +156,7 @@ void system_state_set_wifi_status(bool connected) {
 
 void system_state_set_theme(UiThemeId theme_id) {
   const UiThemeId clamped =
-      ((unsigned)theme_id < (unsigned)kThemeCount) ? theme_id : kThemeSwiss;
+      ((unsigned)theme_id < (unsigned)kThemeCount) ? theme_id : kThemeNova01;
   STATE_LOCK();
   s_global_snapshot.theme_id = clamped;
   STATE_UNLOCK();

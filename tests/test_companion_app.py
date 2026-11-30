@@ -291,9 +291,9 @@ class CompanionAppTests(unittest.TestCase):
         on_disk = json.loads(self.settings_path.read_text(encoding="utf-8"))
         self.assertEqual(on_disk["nic"], "WLAN")
 
-        themed = bridge.set_theme(3)
-        self.assertEqual(themed, {"ok": True, "theme": 3})
-        self.assertEqual(self.device.theme_history, [3])
+        themed = bridge.set_theme(0)
+        self.assertEqual(themed, {"ok": True, "theme": 0})
+        self.assertEqual(self.device.theme_history, [0])
 
         paused = bridge.set_paused(True)
         self.assertEqual(paused, {"ok": True, "paused": True})
@@ -304,7 +304,7 @@ class CompanionAppTests(unittest.TestCase):
         self.assertEqual(self.weather.triggered, 1)
 
         final_state = bridge.get_state()
-        self.assertEqual(final_state["settings"]["theme"], 3)
+        self.assertEqual(final_state["settings"]["theme"], 0)
         self.assertIs(final_state["settings"]["pause"], True)
 
     def test_theme_send_oserror_and_prv_err_payload_handling(self) -> None:
@@ -313,11 +313,11 @@ class CompanionAppTests(unittest.TestCase):
         daemon = self._make_daemon()
         bridge = self._make_bridge(daemon)
 
-        themed = bridge.set_theme(2)
-        self.assertEqual(themed, {"ok": True, "theme": 2})
-        self.assertEqual(daemon.settings.theme, 2)
+        themed = bridge.set_theme(0)
+        self.assertEqual(themed, {"ok": True, "theme": 0})
+        self.assertEqual(daemon.settings.theme, 0)
         on_disk = json.loads(self.settings_path.read_text(encoding="utf-8"))
-        self.assertEqual(on_disk["theme"], 2)
+        self.assertEqual(on_disk["theme"], 0)
 
         self.device.softap_response = {
             "prv": "err",
@@ -339,7 +339,7 @@ class CompanionAppTests(unittest.TestCase):
         daemon = self._make_daemon()
         bridge = self._make_bridge(daemon)
 
-        for bad_theme in (99, True, "bad"):
+        for bad_theme in (1, 99, True, "bad"):
             with self.subTest(theme=bad_theme):
                 result = bridge.set_theme(bad_theme)
                 self.assertEqual(result, {"ok": False, "err": "bad_theme"})
@@ -568,13 +568,13 @@ class CompanionAppTests(unittest.TestCase):
         daemon = self._make_daemon()
         bridge = self._make_bridge(daemon)
 
-        result = bridge.save_settings({"theme": 4})
+        result = bridge.save_settings({"theme": 0})
 
         self.assertIs(result["ok"], True)
-        self.assertEqual(result["settings"]["theme"], 4)
-        self.assertEqual(self.device.theme_history, [4])
+        self.assertEqual(result["settings"]["theme"], 0)
+        self.assertEqual(self.device.theme_history, [0])
         on_disk = json.loads(self.settings_path.read_text(encoding="utf-8"))
-        self.assertEqual(on_disk["theme"], 4)
+        self.assertEqual(on_disk["theme"], 0)
 
     def test_api_settings_validates_setup_done(self) -> None:
         """``setup_done`` 只接受布尔值，非法值返回 ``bad_setup_done``。"""

@@ -78,7 +78,7 @@ SIM_EXPORT int sim_init(void) {
   lunar_service_init_from_memory(lunar_blob->data, lunar_blob->size);
 
   system_state_init();
-  system_state_set_theme(kThemeSwiss);
+  system_state_set_theme(kThemeNova01);
 
   /* WiFi 真实路径是 wifi_manager 异步回调；仿真视为已连接。 */
   system_state_set_wifi_status(true);
@@ -181,12 +181,12 @@ SIM_EXPORT void sim_tick(void) {
   }
 }
 
-/** 直选主题（供键盘 1-5）；越界值由 system_state_set_theme 夹紧。 */
+/** 直选主题（供键盘 1）；越界值由 system_state_set_theme 夹紧。 */
 SIM_EXPORT void sim_set_theme(int theme) {
   system_state_set_theme((UiThemeId)theme);
 }
 
-/** 真实 theme_switch_advance：按键循环五套主题，返回新主题。 */
+/** 真实 theme_switch_advance：单主题下返回 NOVA 01。 */
 SIM_EXPORT int sim_advance_theme(void) {
   SystemSnapshot snap;
   system_state_get_snapshot(&snap);

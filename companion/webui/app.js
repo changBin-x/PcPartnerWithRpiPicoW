@@ -28,98 +28,35 @@ const MAX_HISTORY = 40;
 const MONO = "Consolas, 'Courier New', monospace";
 
 /**
- * 五套设备主题色板。
+ * NOVA 01 设备主题色板。
  *
  * 数值与固件 `ui_theme.c` 的 RGB565 原值一致，按位精确展开后用于 canvas
- * 预览；顺序即主题编号 0..4。
+ * 预览；固件只保留这一套主题，编号固定为 0。
  */
 const THEMES = [
   {
-    name: "瑞士大字阶",
-    en: "Swiss",
+    name: "NOVA 01",
+    en: "Nova",
     bg: 0x0000,
-    fg: 0xe73c,
-    muted: 0xcebc,
-    dim: 0x9537,
-    line: 0x18e3,
-    surface: 0x0841,
-    surface_hi: 0x18a3,
-    accent: 0x07f9,
-    accent2: 0xfd40,
-    warn: 0xfd40,
-    error: 0xf80a,
-    grid: 0x18a3
-  },
-  {
-    name: "复古终端",
-    en: "Tui",
-    bg: 0x0060,
-    fg: 0x07ec,
-    muted: 0x064a,
-    dim: 0x0486,
-    line: 0x01a2,
-    surface: 0x00a1,
-    surface_hi: 0x07ec,
-    accent: 0x8fe0,
-    accent2: 0x07ec,
-    warn: 0x8fe0,
-    error: 0xf80a,
-    grid: 0x0142
-  },
-  {
-    name: "便当网格",
-    en: "Bento",
-    bg: 0x0862,
-    fg: 0xef9e,
-    muted: 0x8c51,
-    dim: 0x7c0f,
-    line: 0x2125,
-    surface: 0x10a3,
-    surface_hi: 0x2125,
-    accent: 0xfd80,
-    accent2: 0x0734,
-    warn: 0xfd80,
-    error: 0xf80a,
-    grid: 0x2125
-  },
-  {
-    name: "工业示波",
-    en: "Scope",
-    bg: 0x0842,
-    fg: 0xdf9e,
-    muted: 0x7d38,
-    dim: 0x5434,
-    line: 0x10e5,
-    surface: 0x0883,
-    surface_hi: 0x08a3,
-    accent: 0x07f9,
-    accent2: 0xfe40,
-    warn: 0xfe40,
-    error: 0xf80a,
-    grid: 0x1105
-  },
-  {
-    name: "战术机甲",
-    en: "Hud",
-    bg: 0x0021,
-    fg: 0x077f,
-    muted: 0x6cb7,
-    dim: 0x5c12,
-    line: 0x1106,
-    surface: 0x0842,
-    surface_hi: 0x0862,
-    accent: 0x077f,
-    accent2: 0xf80a,
-    warn: 0xf80a,
-    error: 0xf80a,
-    grid: 0x10c5
+    fg: 0xffff,
+    muted: 0x9517,
+    dim: 0x42ad,
+    line: 0x18e5,
+    surface: 0x0862,
+    surface_hi: 0x10c4,
+    accent: 0x073f,
+    accent2: 0xaabe,
+    warn: 0x3c1e,
+    error: 0xfaa6,
+    grid: 0x18e5,
+    sun: 0xfe62
   }
 ];
 
-if (THEMES.length === 5) {
-  // 契约：五套主题与固件 ui_theme.c 一一对应。
+if (THEMES.length === 1) {
+  // 契约：唯一主题与固件 ui_theme.c 一一对应。
 } else {
-  console.error("主题数量应为 5，实际为 " + THEMES.length);
+  console.error("主题数量应为 1，实际为 " + THEMES.length);
 }
 
 /** 设备返回的配网错误码 → 用户可执行的中文提示。 */
@@ -326,7 +263,7 @@ function weekdayText(date) {
  * 把主题编号收敛到合法范围。
  *
  * @param {*} value 候选编号。
- * @returns {number} 0..4 的整数。
+ * @returns {number} 0（NOVA 01）或越界回退值 0。
  */
 function clampTheme(value) {
   const index = Number(value);
@@ -407,7 +344,9 @@ function palette(theme) {
     accent: rgb565(theme.accent),
     accent2: rgb565(theme.accent2),
     warn: rgb565(theme.warn),
-    grid: rgb565(theme.grid)
+    error: rgb565(theme.error),
+    grid: rgb565(theme.grid),
+    sun: rgb565(theme.sun || 0xfe62)
   };
 }
 
@@ -883,7 +822,7 @@ function renderThemeGrid(host, selected, handler) {
     name.className = "tname";
     name.textContent = theme.name;
     const small = document.createElement("small");
-    small.textContent = index + 1 + " 号主题";
+    small.textContent = "唯一主题";
     name.appendChild(small);
 
     const tick = document.createElement("span");
@@ -899,7 +838,7 @@ function renderThemeGrid(host, selected, handler) {
 }
 
 /**
- * 按当前设置同步主界面的五主题网格。
+ * 按当前设置同步主界面的单主题网格。
  */
 function syncThemeGrid() {
   const host = $("themeGrid");
@@ -2219,10 +2158,10 @@ function renderWizard() {
       "</div>";
     bindWizardStepThree();
   } else {
-    hint.textContent = "最后一步：挑一套配色，就可以开始用了。";
+    hint.textContent = "最后一步：确认 NOVA 01 主题，就可以开始用了。";
     body.innerHTML =
-      '<div class="wlead">选一套屏幕主题</div>' +
-      '<p class="wsub">以后随时能换，按屏幕上的键也可以。</p>' +
+      '<div class="wlead">屏幕主题 · NOVA 01</div>' +
+      '<p class="wsub">固件内置单主题，无需额外选择。</p>' +
       '<div class="tgrid" id="wThemeGrid"></div>' +
       '<div class="srow" style="margin-top:16px;border:1px solid var(--line);border-radius:10px;padding:12px 16px">' +
       '<div class="sl">开机自动启动<div class="sd">开电脑自动点亮屏幕，不弹窗不打扰；随时可以关</div></div>' +
@@ -2662,20 +2601,35 @@ function drawDevicePane(canvas, themeIndex, page) {
   const now = new Date();
   const device = state.device || {};
   const rssi = Number(device.rssi);
+  const weather = state.weather || {};
+  const metrics = state.metrics || {};
+  const temperature = Number(weather.temperature);
   const info = {
     time: clockText(now),
     hm: hmText(now),
     date: dateText(now),
     weekday: weekdayText(now),
     weather: weatherText(),
+    condition: weather.weather || "云",
+    city: weather.city || "--",
+    temperature: Number.isFinite(temperature) ? Math.round(temperature) : null,
     link: linkText(),
     online: !!device.online,
     rssiText: device.online && Number.isFinite(rssi) && rssi < 0 ? rssi + " dBm" : "--",
     signal: signalLevel(rssi),
     percent: signalPercent(rssi),
     mode: modeLabel(device.mode),
-    sent: Number.isFinite(Number((state.metrics || {}).sent)) ? Number(state.metrics.sent) : 0,
-    seq: Number.isFinite(Number((state.metrics || {}).seq)) ? Number(state.metrics.seq) : 0,
+    sent: Number.isFinite(Number(metrics.sent)) ? Number(metrics.sent) : 0,
+    seq: Number.isFinite(Number(metrics.seq)) ? Number(metrics.seq) : 0,
+    cpu: Number.isFinite(Number(metrics.cpu)) ? Number(metrics.cpu) : null,
+    ram: Number.isFinite(Number(metrics.ram)) ? Number(metrics.ram) : null,
+    gpu: Number.isFinite(Number(metrics.gpu)) ? Number(metrics.gpu) : null,
+    gpuValid: !!metrics.gpu_valid,
+    cpuLabel: metrics.cpu_label || "CPU",
+    ramLabel: metrics.ram_label || "RAM",
+    gpuLabel: metrics.gpu_label || "GPU",
+    up: metrics.tx_mbps,
+    down: metrics.rx_mbps,
     rate: state.history.rate.length ? state.history.rate[state.history.rate.length - 1] : 0
   };
 
@@ -2692,378 +2646,417 @@ function drawDevicePane(canvas, themeIndex, page) {
 }
 
 /**
- * 绘制主题化键值行。
+ * 画圆角矩形路径。
  *
  * @param {CanvasRenderingContext2D} ctx 画布上下文。
- * @param {object} colors 调色板。
- * @param {number} y 纵坐标。
- * @param {string} label 左侧标签。
- * @param {string} value 右侧值。
- * @param {string} valueColor 值颜色。
+ * @param {number} x 左上角 x。
+ * @param {number} y 左上角 y。
+ * @param {number} w 宽度。
+ * @param {number} h 高度。
+ * @param {number} r 圆角半径。
  */
-function drawKeyValue(ctx, colors, y, label, value, valueColor) {
-  ctx.font = "9px " + MONO;
-  ctx.textAlign = "left";
-  ctx.fillStyle = colors.muted;
-  ctx.fillText(label, 4, y);
-  ctx.textAlign = "right";
-  ctx.fillStyle = valueColor || colors.fg;
-  ctx.fillText(value, 124, y);
-  ctx.textAlign = "left";
+function roundRectPath(ctx, x, y, w, h, r) {
+  const radius = Math.max(0, Math.min(r, Math.min(w, h) / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
 }
 
 /**
- * 绘制四角括号（Hud 主题）。
+ * 画 NOVA 01 圆角描边卡片。
  *
  * @param {CanvasRenderingContext2D} ctx 画布上下文。
- * @param {string} color 线条颜色。
+ * @param {object} colors 调色板。
+ * @param {number} x 左上角 x。
+ * @param {number} y 左上角 y。
+ * @param {number} w 宽度。
+ * @param {number} h 高度。
+ * @param {number} r 圆角半径。
  */
-function drawCorners(ctx, color) {
-  ctx.strokeStyle = color;
+function roundCard(ctx, colors, x, y, w, h, r) {
+  roundRectPath(ctx, x, y, w, h, r);
+  ctx.fillStyle = colors.surface;
+  ctx.fill();
+  ctx.strokeStyle = colors.line;
   ctx.lineWidth = 1;
-  const corners = [
-    [2, 2, 1, 1],
-    [126, 2, -1, 1],
-    [2, 158, 1, -1],
-    [126, 158, -1, -1]
-  ];
-  corners.forEach((corner) => {
-    ctx.beginPath();
-    ctx.moveTo(corner[0] + corner[2] * 9, corner[1]);
-    ctx.lineTo(corner[0], corner[1]);
-    ctx.lineTo(corner[0], corner[1] + corner[3] * 9);
-    ctx.stroke();
-  });
+  ctx.stroke();
 }
 
 /**
- * 绘制信号格。
+ * 画环形进度仪表。
  *
  * @param {CanvasRenderingContext2D} ctx 画布上下文。
  * @param {object} colors 调色板。
- * @param {number} x 横坐标。
- * @param {number} y 纵坐标。
- * @param {number} level 0..4。
+ * @param {number} cx 圆心 x。
+ * @param {number} cy 圆心 y。
+ * @param {number} radius 外半径。
+ * @param {number} thickness 环宽。
+ * @param {number} percent 0..100。
+ * @param {string} color 进度色。
  */
-function drawSignalBars(ctx, colors, x, y, level) {
-  for (let i = 0; i < 4; i += 1) {
-    ctx.fillStyle = i < level ? colors.accent : colors.dim;
-    ctx.fillRect(x + i * 5, y + 7 - i * 2, 3, 2 + i * 2);
+function arcGauge(ctx, colors, cx, cy, radius, thickness, percent, color) {
+  const value = Math.max(0, Math.min(100, Number(percent) || 0));
+  ctx.lineWidth = thickness;
+  ctx.lineCap = "butt";
+  ctx.strokeStyle = colors.line;
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.stroke();
+  if (value > 0) {
+    ctx.strokeStyle = color;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * value / 100);
+    ctx.stroke();
   }
 }
 
 /**
- * 绘制仪表页。
+ * 画 12 段进度条。
+ *
+ * @param {CanvasRenderingContext2D} ctx 画布上下文。
+ * @param {object} colors 调色板。
+ * @param {number} x 左上角 x。
+ * @param {number} y 左上角 y。
+ * @param {number} w 宽度。
+ * @param {number} h 高度。
+ * @param {number} percent 0..100。
+ * @param {string} color 激活段颜色。
+ */
+function segmentBar(ctx, colors, x, y, w, h, percent, color) {
+  const total = 12;
+  const gap = 2;
+  const segW = Math.max(1, Math.floor((w - gap * (total - 1)) / total));
+  const active = Math.max(0, Math.min(total, Math.round((Number(percent) || 0) / 100 * total)));
+  for (let i = 0; i < total; i += 1) {
+    ctx.fillStyle = i < active ? color : colors.surfaceHi;
+    ctx.fillRect(x + i * (segW + gap), y, segW, h);
+  }
+}
+
+/**
+ * 按像素宽度截断文本。
+ *
+ * @param {CanvasRenderingContext2D} ctx 画布上下文。
+ * @param {string} text 原始文本。
+ * @param {number} maxWidth 最大宽度。
+ * @returns {string} 截断后的文本。
+ */
+function fitText(ctx, text, maxWidth) {
+  const source = String(text || "");
+  if (ctx.measureText(source).width <= maxWidth) {
+    return source;
+  }
+  let clipped = source;
+  while (clipped.length > 0 && ctx.measureText(clipped + "...").width > maxWidth) {
+    clipped = clipped.slice(0, -1);
+  }
+  return clipped ? clipped + "..." : "";
+}
+
+/**
+ * 画发光波浪曲线。
+ *
+ * @param {CanvasRenderingContext2D} ctx 画布上下文。
+ * @param {number} x 左上角 x。
+ * @param {number} y 左上角 y。
+ * @param {number} w 宽度。
+ * @param {number} h 高度。
+ * @param {number[]} values 采样序列。
+ * @param {string} color 曲线颜色。
+ * @param {string} bg 卡片底色。
+ */
+function waveGraph(ctx, x, y, w, h, values, color, bg) {
+  let data = Array.isArray(values) ? values.filter((v) => Number.isFinite(Number(v))) : [];
+  if (data.length < 2) {
+    data = [28, 34, 40, 46, 50, 46, 40, 34, 28, 32, 36, 32];
+  }
+  const max = Math.max(1, Math.max.apply(null, data));
+  const points = data.map((value, index) => {
+    const px = x + (index / (data.length - 1)) * (w - 1);
+    const ratio = Math.max(0, Math.min(1, Number(value) / max));
+    return [px, y + h - 2 - ratio * (h - 4)];
+  });
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(points[0][0], points[0][1]);
+  points.slice(1).forEach((point) => ctx.lineTo(point[0], point[1]));
+  ctx.lineTo(points[points.length - 1][0], y + h - 1);
+  ctx.lineTo(points[0][0], y + h - 1);
+  ctx.closePath();
+  ctx.globalAlpha = 0.22;
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(points[0][0], points[0][1]);
+  points.slice(1).forEach((point) => ctx.lineTo(point[0], point[1]));
+  ctx.stroke();
+  ctx.fillStyle = bg;
+}
+
+/**
+ * 画 Wi-Fi 信号条。
+ *
+ * @param {CanvasRenderingContext2D} ctx 画布上下文。
+ * @param {object} colors 调色板。
+ * @param {number} x 左上角 x。
+ * @param {number} y 左上角 y。
+ * @param {boolean} online 是否在线。
+ */
+function wifiIcon(ctx, colors, x, y, online) {
+  const color = online ? colors.fg : colors.dim;
+  ctx.fillStyle = color;
+  ctx.fillRect(x, y + 4, 2, 4);
+  ctx.fillRect(x + 3, y + 2, 2, 6);
+  ctx.fillRect(x + 6, y, 2, 8);
+}
+
+/**
+ * 画上下箭头。
+ *
+ * @param {CanvasRenderingContext2D} ctx 画布上下文。
+ * @param {string} color 箭头颜色。
+ * @param {number} x 左上角 x。
+ * @param {number} y 左上角 y。
+ * @param {boolean} up true 表示上行箭头。
+ */
+function arrowIcon(ctx, color, x, y, up) {
+  ctx.fillStyle = color;
+  if (up) {
+    ctx.fillRect(x + 3, y + 4, 1, 5);
+    ctx.beginPath();
+    ctx.moveTo(x + 3.5, y);
+    ctx.lineTo(x + 7, y + 4);
+    ctx.lineTo(x, y + 4);
+    ctx.closePath();
+    ctx.fill();
+  } else {
+    ctx.fillRect(x + 3, y, 1, 5);
+    ctx.beginPath();
+    ctx.moveTo(x + 3.5, y + 9);
+    ctx.lineTo(x + 7, y + 5);
+    ctx.lineTo(x, y + 5);
+    ctx.closePath();
+    ctx.fill();
+  }
+}
+
+/**
+ * 画 NOVA 01 天气矢量图标。
+ *
+ * @param {CanvasRenderingContext2D} ctx 画布上下文。
+ * @param {object} colors 调色板。
+ * @param {number} x 左上角 x。
+ * @param {number} y 左上角 y。
+ * @param {string} condition 天气描述。
+ */
+function weatherIcon(ctx, colors, x, y, condition) {
+  const text = String(condition || "");
+  const rain = text.indexOf("雨") !== -1 || text.indexOf("雷") !== -1;
+  const snow = text.indexOf("雪") !== -1;
+  const cloudy = text.indexOf("云") !== -1 || text.indexOf("阴") !== -1 || text.indexOf("雾") !== -1;
+  const clear = text.indexOf("晴") !== -1;
+  const sun = colors.sun || "#FACC15";
+  if (clear && !cloudy && !rain && !snow) {
+    ctx.fillStyle = sun;
+    ctx.beginPath();
+    ctx.arc(x + 10, y + 10, 5, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+  if (!rain && !snow && !cloudy) {
+    ctx.fillStyle = sun;
+    ctx.beginPath();
+    ctx.arc(x + 18, y + 7, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = colors.fg;
+  ctx.beginPath();
+  ctx.arc(x + 8, y + 15, 7, 0, Math.PI * 2);
+  ctx.arc(x + 16, y + 11, 8, 0, Math.PI * 2);
+  ctx.arc(x + 24, y + 15, 7, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = colors.surface;
+  ctx.fillRect(x + 2, y + 16, 28, 6);
+  ctx.fillStyle = colors.fg;
+  ctx.fillRect(x + 3, y + 21, 26, 2);
+  if (rain) {
+    ctx.fillStyle = colors.warn;
+    for (let i = 0; i < 3; i += 1) {
+      ctx.fillRect(x + 7 + i * 6, y + 24, 1, 4);
+    }
+  } else if (snow) {
+    ctx.fillStyle = colors.fg;
+    for (let i = 0; i < 3; i += 1) {
+      ctx.fillRect(x + 7 + i * 6, y + 25, 2, 2);
+    }
+  }
+}
+
+/**
+ * 把 MB/s 格式化成顶栏短文本。
+ *
+ * @param {*} value 原始速率。
+ * @returns {string} 形如 0.0M / 12M / 1.2G。
+ */
+function rateText(value) {
+  const rate = Number(value);
+  if (!Number.isFinite(rate) || rate < 0) {
+    return "--M";
+  }
+  if (rate >= 1000) {
+    return (rate / 1000).toFixed(1) + "G";
+  }
+  if (rate >= 10) {
+    return Math.round(rate) + "M";
+  }
+  return rate.toFixed(1) + "M";
+}
+
+/**
+ * 绘制 NOVA 01 仪表页。
  *
  * @param {CanvasRenderingContext2D} ctx 画布上下文。
  * @param {object} colors 调色板。
  * @param {object} info 状态数据。
- * @param {number} themeIndex 主题编号。
  */
-function drawDashPage(ctx, colors, info, themeIndex) {
-  if (themeIndex === 1) {
-    for (let y = 0; y < 160; y += 4) {
-      ctx.fillStyle = "rgba(255,255,255,.04)";
-      ctx.fillRect(0, y, 128, 1);
-    }
-    ctx.fillStyle = colors.fg;
-    ctx.fillRect(0, 0, 128, 13);
-    ctx.fillStyle = colors.bg;
-    ctx.font = "bold 9px " + MONO;
-    ctx.fillText("PC://MONITOR", 4, 2);
-    ctx.textAlign = "right";
-    ctx.fillText(info.hm, 124, 2);
-    ctx.textAlign = "left";
-    ctx.strokeStyle = colors.dim;
-    ctx.strokeRect(2.5, 18.5, 123, 124);
-    const cursor = [
-      ["LINK", info.online ? "OK" : "DOWN"],
-      ["MODE", info.mode],
-      ["RSSI", info.rssiText],
-      ["WX", info.weather],
-      ["SEQ", String(info.seq)],
-      ["DATE", info.date + " " + info.weekday]
-    ];
-    cursor.forEach((row, index) => {
-      ctx.font = "9px " + MONO;
-      ctx.fillStyle = colors.fg;
-      ctx.fillText(">", 6, 25 + index * 17);
-      ctx.fillStyle = colors.muted;
-      ctx.fillText(row[0], 14, 25 + index * 17);
-      ctx.fillStyle = index === 0 && !info.online ? colors.warn : colors.fg;
-      ctx.textAlign = "right";
-      ctx.fillText(row[1], 122, 25 + index * 17);
-      ctx.textAlign = "left";
-    });
-    ctx.fillStyle = colors.fg;
-    ctx.fillRect(96, 131, 5, 9);
-    return;
-  }
+function drawDashPage(ctx, colors, info) {
+  const online = !!info.online;
+  const cpu = info.cpu === null ? 0 : info.cpu;
+  const ram = info.ram === null ? 0 : info.ram;
+  const gpuValid = !!info.gpuValid;
+  const gpu = gpuValid && info.gpu !== null ? info.gpu : 0;
+  const ramColor = Number(ram) > 90 ? colors.error : colors.accent2;
 
-  if (themeIndex === 2) {
-    ctx.font = "8px " + MONO;
-    const weatherWidth = ctx.measureText(info.weather).width;
-    ctx.fillStyle = colors.surface;
-    ctx.fillRect(2, 3, Math.min(116, weatherWidth + 8), 12);
-    ctx.fillStyle = colors.accent;
-    ctx.fillText(info.weather, 5, 5);
-    drawSignalBars(ctx, colors, 108, 4, info.signal);
-    const cell = (x, y, label, value) => {
-      ctx.fillStyle = colors.surface;
-      ctx.fillRect(x, y, 56, 44);
-      ctx.strokeStyle = colors.line;
-      ctx.strokeRect(x + 0.5, y + 0.5, 55, 43);
-      ctx.font = "8px " + MONO;
-      ctx.fillStyle = colors.muted;
-      ctx.fillText(label, x + 5, y + 4);
-      ctx.font = "bold 13px " + MONO;
-      ctx.fillStyle = colors.fg;
-      ctx.fillText(value, x + 5, y + 17);
-    };
-    cell(4, 20, "LINK", info.online ? "ON" : "OFF");
-    cell(68, 20, "RSSI", info.rssiText.replace(" dBm", ""));
-    cell(4, 68, "WX", info.weather.replace(/\s+/g, " ").slice(0, 14));
-    cell(68, 68, "SEQ", String(info.seq));
-    ctx.fillStyle = colors.line;
-    ctx.fillRect(4, 119, 120, 1);
-    ctx.textAlign = "center";
-    ctx.font = "bold 10px " + MONO;
-    ctx.fillStyle = colors.fg;
-    ctx.fillText(info.time, 64, 126);
-    ctx.font = "9px " + MONO;
-    ctx.fillStyle = colors.muted;
-    ctx.fillText(info.date + " " + info.weekday, 64, 142);
-    ctx.textAlign = "left";
-    return;
-  }
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
 
-  if (themeIndex === 3) {
-    ctx.font = "9px " + MONO;
-    ctx.fillStyle = colors.muted;
-    ctx.fillText("CH1 PUSH", 4, 3);
-    ctx.textAlign = "right";
-    ctx.font = "bold 15px " + MONO;
-    ctx.fillStyle = colors.fg;
-    ctx.fillText(String(info.rate) + "/s", 124, 0);
-    ctx.textAlign = "left";
-    ctx.fillStyle = colors.muted;
-    ctx.font = "9px " + MONO;
-    ctx.fillText(info.weather, 4, 16);
-    drawSignalBars(ctx, colors, 108, 18, info.signal);
-    ctx.fillStyle = colors.grid;
-    for (let x = 6; x < 124; x += 12) {
-      ctx.fillRect(x, 40, 1, 76);
-    }
-    for (let y = 40; y < 116; y += 12) {
-      ctx.fillRect(6, y, 118, 1);
-    }
-    ctx.fillStyle = colors.accent2;
-    for (let x = 6; x < 124; x += 12) {
-      ctx.fillRect(x, 116, 1, 3);
-    }
-    ctx.font = "7px " + MONO;
-    ctx.fillStyle = colors.muted;
-    ctx.fillText("PEAK", 3, 38);
-    ctx.fillText("0", 3, 110);
-    const values = state.history.rate.slice(-16);
-    if (values.length > 1) {
-      const peak = Math.max(1, Math.max.apply(null, values));
-      ctx.strokeStyle = colors.accent;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      values.forEach((value, index) => {
-        const x = 6 + index * (116 / (values.length - 1));
-        const y = 112 - (value / peak) * 66;
-        if (index === 0) {
-          ctx.moveTo(x, y);
-        } else {
-          ctx.lineTo(x, y);
-        }
-      });
-      ctx.stroke();
-    }
-    ctx.font = "9px " + MONO;
-    ctx.fillStyle = colors.fg;
-    ctx.fillText("LINK", 4, 124);
-    ctx.fillStyle = colors.muted;
-    ctx.fillText(info.online ? "OK" : "DOWN", 30, 124);
-    ctx.fillStyle = colors.fg;
-    ctx.fillText("RSSI", 4, 136);
-    ctx.fillStyle = colors.muted;
-    ctx.fillText(info.rssiText, 30, 136);
-    ctx.textAlign = "right";
-    ctx.fillStyle = colors.muted;
-    ctx.fillText("SEQ " + info.seq, 124, 136);
-    ctx.textAlign = "center";
-    ctx.font = "bold 10px " + MONO;
-    ctx.fillStyle = colors.fg;
-    ctx.fillText(info.time, 64, 147);
-    ctx.textAlign = "left";
-    return;
-  }
-
-  if (themeIndex === 4) {
-    drawCorners(ctx, colors.accent);
-    ctx.font = "9px " + MONO;
-    ctx.fillStyle = colors.accent;
-    ctx.fillText(info.weather, 4, 6);
-    drawSignalBars(ctx, colors, 108, 12, info.signal);
-    const cx = 64;
-    const cy = 76;
-    const radius = 27;
-    ctx.strokeStyle = colors.dim;
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.strokeStyle = colors.accent;
-    ctx.beginPath();
-    ctx.arc(cx, cy, radius, -Math.PI / 2, -Math.PI / 2 + (Math.PI * 2 * info.percent) / 100);
-    ctx.stroke();
-    ctx.textAlign = "center";
-    ctx.font = "bold 18px " + MONO;
-    ctx.fillStyle = colors.fg;
-    ctx.fillText(info.online ? "ON" : "OFF", cx, cy - 14);
-    ctx.font = "9px " + MONO;
-    ctx.fillStyle = colors.muted;
-    ctx.fillText(info.mode, cx, cy + 2);
-    ctx.textAlign = "left";
-    ctx.fillStyle = colors.muted;
-    ctx.fillText("RSSI", 4, 44);
-    ctx.fillStyle = colors.fg;
-    ctx.fillText(info.rssiText, 26, 44);
-    ctx.fillStyle = colors.muted;
-    ctx.fillText("PUSH", 4, 56);
-    ctx.fillStyle = colors.fg;
-    ctx.fillText(String(info.rate) + "/s", 30, 56);
-    ctx.textAlign = "right";
-    ctx.fillStyle = colors.muted;
-    ctx.fillText("SEQ", 124, 44);
-    ctx.fillStyle = colors.accent;
-    ctx.fillText(String(info.seq), 124, 56);
-    ctx.textAlign = "left";
-    ctx.strokeStyle = colors.line;
-    ctx.beginPath();
-    ctx.moveTo(2, 120);
-    ctx.lineTo(12, 110);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(126, 120);
-    ctx.lineTo(116, 110);
-    ctx.stroke();
-    ctx.textAlign = "center";
-    ctx.font = "bold 10px " + MONO;
-    ctx.fillStyle = colors.fg;
-    ctx.fillText(info.time, 64, 132);
-    ctx.font = "9px " + MONO;
-    ctx.fillStyle = colors.muted;
-    ctx.fillText(info.weekday + " " + info.date, 64, 147);
-    ctx.textAlign = "left";
-    return;
-  }
-
+  /* 顶栏：UP / DOWN / Wi-Fi。 */
+  arrowIcon(ctx, online ? colors.accent : colors.dim, 4, 4, true);
   ctx.font = "8px " + MONO;
-  ctx.fillStyle = colors.muted;
-  ctx.fillText(info.weather, 4, 4);
-  drawSignalBars(ctx, colors, 108, 6, info.signal);
-  ctx.font = "9px " + MONO;
-  ctx.fillStyle = colors.muted;
-  ctx.fillText("PC LINK", 4, 20);
-  ctx.font = "bold 34px " + MONO;
-  ctx.fillStyle = info.online ? colors.fg : colors.warn;
-  ctx.fillText(info.online ? "ON" : "OFF", 2, 30);
-  ctx.fillStyle = colors.line;
-  ctx.fillRect(4, 80, 120, 1);
-  drawKeyValue(ctx, colors, 88, "RSSI", info.rssiText, colors.fg);
-  drawKeyValue(ctx, colors, 102, "PUSH", String(info.rate) + "/s", colors.accent);
-  drawKeyValue(ctx, colors, 116, "SEQ", String(info.seq), colors.fg);
-  ctx.fillStyle = colors.line;
-  ctx.fillRect(4, 130, 120, 1);
-  ctx.font = "9px " + MONO;
+  ctx.fillStyle = online ? colors.accent : colors.dim;
+  ctx.fillText(rateText(info.up), 13, 4);
+  arrowIcon(ctx, online ? colors.accent2 : colors.dim, 55, 4, false);
+  ctx.fillStyle = online ? colors.accent2 : colors.dim;
+  ctx.fillText(rateText(info.down), 64, 4);
+  wifiIcon(ctx, colors, 112, 5, online);
+
+  /* CPU 卡片。 */
+  roundCard(ctx, colors, 3, 20, 122, 44, 6);
+  arcGauge(ctx, colors, 20, 42, 14, 3, cpu, colors.accent);
+  ctx.textAlign = "center";
   ctx.fillStyle = colors.fg;
-  ctx.fillText(info.time, 4, 136);
-  ctx.textAlign = "right";
+  ctx.font = "8px " + MONO;
+  ctx.fillText(info.cpu === null ? "--" : Math.round(cpu) + "%", 20, 38);
+  ctx.textAlign = "left";
   ctx.fillStyle = colors.muted;
-  ctx.fillText(info.date + " " + info.weekday, 124, 147);
+  ctx.fillText(fitText(ctx, info.cpuLabel, 84), 37, 23);
+  waveGraph(ctx, 37, 33, 85, 26, state.history.rate, colors.accent, colors.surface);
+
+  /* RAM 卡片。 */
+  roundCard(ctx, colors, 3, 67, 122, 44, 6);
+  arcGauge(ctx, colors, 20, 89, 14, 3, ram, ramColor);
+  ctx.textAlign = "center";
+  ctx.fillStyle = colors.fg;
+  ctx.font = "8px " + MONO;
+  ctx.fillText(info.ram === null ? "--" : Math.round(ram) + "%", 20, 85);
+  ctx.textAlign = "left";
+  ctx.fillStyle = colors.muted;
+  ctx.fillText(fitText(ctx, info.ramLabel, 84), 37, 70);
+  segmentBar(ctx, colors, 37, 81, 85, 8, ram, ramColor);
+  ctx.fillStyle = colors.dim;
+  ctx.fillText("占用 " + (info.ram === null ? "--" : Math.round(ram)) + "%", 37, 94);
+  ctx.textAlign = "right";
+  ctx.fillText(fitText(ctx, info.ramLabel, 30), 121, 94);
+  ctx.textAlign = "left";
+
+  /* GPU 卡片。 */
+  roundCard(ctx, colors, 3, 114, 122, 44, 6);
+  arcGauge(ctx, colors, 20, 136, 14, 3, gpu, gpuValid ? colors.warn : colors.dim);
+  ctx.textAlign = "center";
+  ctx.fillStyle = colors.fg;
+  ctx.font = "8px " + MONO;
+  ctx.fillText(gpuValid ? Math.round(gpu) + "%" : "--", 20, 132);
+  ctx.textAlign = "left";
+  ctx.fillStyle = gpuValid ? colors.muted : colors.dim;
+  ctx.fillText(fitText(ctx, info.gpuLabel, 84), 37, 117);
+  segmentBar(ctx, colors, 37, 128, 85, 8, gpu, gpuValid ? colors.warn : colors.surfaceHi);
+  ctx.fillStyle = gpuValid ? colors.muted : colors.dim;
+  ctx.fillText(gpuValid ? "在线" : "待机", 37, 141);
+  ctx.textAlign = "right";
+  ctx.fillStyle = colors.dim;
+  ctx.fillText(fitText(ctx, info.gpuLabel, 30), 121, 141);
   ctx.textAlign = "left";
 }
 
 /**
- * 绘制时钟页。
+ * 绘制 NOVA 01 时钟页。
  *
  * @param {CanvasRenderingContext2D} ctx 画布上下文。
  * @param {object} colors 调色板。
  * @param {object} info 状态数据。
- * @param {number} themeIndex 主题编号。
  */
-function drawClockPage(ctx, colors, info, themeIndex) {
-  if (themeIndex === 1) {
-    for (let y = 0; y < 160; y += 4) {
-      ctx.fillStyle = "rgba(255,255,255,.04)";
-      ctx.fillRect(0, y, 128, 1);
-    }
-    ctx.fillStyle = colors.fg;
-    ctx.fillRect(0, 0, 128, 13);
-    ctx.fillStyle = colors.bg;
-    ctx.font = "bold 9px " + MONO;
-    ctx.fillText("PC://CLOCK", 4, 2);
-    ctx.textAlign = "right";
-    ctx.fillText(info.weekday, 124, 2);
-    ctx.textAlign = "left";
-    ctx.strokeStyle = colors.dim;
-    ctx.strokeRect(2.5, 18.5, 123, 126);
-  }
-  if (themeIndex === 2) {
-    ctx.fillStyle = colors.surface;
-    ctx.fillRect(2, 22, 124, 18);
-  }
-  if (themeIndex === 3) {
-    ctx.fillStyle = colors.grid;
-    for (let x = 6; x < 124; x += 12) {
-      ctx.fillRect(x, 96, 1, 42);
-    }
-  }
-  if (themeIndex === 4) {
-    drawCorners(ctx, colors.accent);
-  }
+function drawClockPage(ctx, colors, info) {
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
 
-  drawSignalBars(ctx, colors, 4, 6, info.signal);
-  ctx.font = "10px " + MONO;
-  ctx.fillStyle = colors.accent;
-  ctx.fillText(info.weather, 24, 5);
+  /* 顶栏：状态点 + 文字 + Wi-Fi。 */
+  ctx.fillStyle = info.online ? colors.accent : colors.dim;
+  ctx.beginPath();
+  ctx.arc(6.5, 6.5, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.font = "8px " + MONO;
+  ctx.fillStyle = info.online ? colors.muted : colors.dim;
+  ctx.fillText(info.online ? "主机在线" : "本地时钟", 11, 1);
+  wifiIcon(ctx, colors, 112, 4, info.online);
 
+  /* 主时钟卡片。 */
+  roundCard(ctx, colors, 3, 16, 122, 60, 6);
   ctx.textAlign = "center";
-  ctx.font = "bold 26px " + MONO;
   ctx.fillStyle = colors.fg;
-  ctx.fillText(info.time, 64, 46);
+  ctx.font = "bold 18px " + MONO;
+  ctx.fillText(info.time, 64, 20);
+  ctx.fillStyle = colors.accent;
+  ctx.font = "9px " + MONO;
+  ctx.fillText(info.date + " " + info.weekday, 64, 41);
+  ctx.fillStyle = colors.line;
+  ctx.fillRect(12, 53, 104, 1);
+  ctx.fillStyle = colors.warn;
+  ctx.font = "8px " + MONO;
+  ctx.fillText(info.link, 64, 57);
 
-  const weekday = "星期" + info.weekday.slice(1);
-  ctx.font = "bold 10px " + MONO;
-  const weekdayWidth = ctx.measureText(weekday).width;
-  ctx.fillStyle = themeIndex === 1 ? colors.fg : colors.surface;
-  ctx.fillRect(64 - weekdayWidth / 2 - 6, 84, weekdayWidth + 12, 15);
-  ctx.fillStyle = themeIndex === 1 ? colors.bg : colors.fg;
-  ctx.fillText(weekday, 64, 87);
-
+  /* 天气卡片。 */
+  roundCard(ctx, colors, 3, 80, 122, 77, 6);
+  weatherIcon(ctx, colors, 10, 92, info.condition);
+  ctx.textAlign = "left";
+  ctx.fillStyle = colors.muted;
+  ctx.font = "8px " + MONO;
+  ctx.fillText(fitText(ctx, info.city, 72), 48, 85);
+  ctx.fillStyle = colors.fg;
+  ctx.font = "bold 24px " + MONO;
+  const tempText = info.temperature === null ? "--" : String(info.temperature);
+  ctx.fillText(tempText, 48, 96);
+  ctx.fillStyle = colors.muted;
   ctx.font = "10px " + MONO;
+  ctx.fillText("度", 48 + ctx.measureText(tempText).width + 2, 108);
   ctx.fillStyle = colors.fg;
-  ctx.fillText(info.date, 64, 108);
-  ctx.fillStyle = colors.accent2;
-  ctx.fillText(info.link, 64, 124);
-
-  if (themeIndex === 3) {
-    ctx.fillStyle = colors.accent2;
-    for (let x = 6; x < 122; x += 12) {
-      ctx.fillRect(x, 150, 1, 3);
-    }
-  }
-  if (themeIndex === 1) {
-    ctx.strokeStyle = colors.dim;
-    ctx.beginPath();
-    ctx.moveTo(6, 149);
-    ctx.lineTo(122, 149);
-    ctx.stroke();
-  }
+  ctx.font = "9px " + MONO;
+  ctx.fillText(fitText(ctx, info.condition, 72), 48, 124);
+  ctx.fillStyle = colors.muted;
+  ctx.font = "8px " + MONO;
+  ctx.fillText(info.temperature === null ? "天气暂不可用" : "实时气象", 48, 139);
+  ctx.textAlign = "right";
+  ctx.fillText(info.temperature === null ? "正在同步" : "已同步", 122, 139);
   ctx.textAlign = "left";
 }
 
@@ -3247,7 +3240,7 @@ function bindStaticEvents() {
 }
 
 /**
- * 全局快捷键：1-5 切主题、P 暂停、Esc 关闭向导。
+ * 全局快捷键：1 回到 NOVA 01、P 暂停、Esc 关闭向导。
  *
  * @param {KeyboardEvent} event 键盘事件。
  */
@@ -3263,8 +3256,8 @@ function handleKeydown(event) {
   if (wizard.open) {
     return;
   }
-  if (["1", "2", "3", "4", "5"].indexOf(event.key) !== -1) {
-    applyTheme(Number(event.key) - 1);
+  if (event.key === "1") {
+    applyTheme(0);
   }
   if (event.key.toLowerCase() === "p") {
     setPaused(!(state.settings && state.settings.pause));

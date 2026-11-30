@@ -14,7 +14,7 @@ alwaysApply: true
 
 ## 0. 项目速览（必填：复制到项目后，agent使用/brainstorming技能调研项目，把项目概况使用n2n-memory mcp存入项目记忆后，后在此处填充）
 
-- **项目**：Pico W 电脑状态屏（PcPartnerWithRpiPicoW）。把 1.8 英寸 ST7735S 128×160 SPI TFT 接到 Raspberry Pi Pico W（RP2040，非 Pico 2 W），做成局域网桌面副屏。主机在线时显示 CPU/GPU/内存与 ETH RX/TX（UDP v2 指标包，5 套主题）；主机离线超过 3000 ms 自动切到时钟与万年历（UTC+8 时间、公历日期星期、1901–2100 HKO 干支农历、在线天气）。配网走 USB CDC 或 SoftAP（GP15 长按 3 秒），断电保留。仓库地址：<https://github.com/changBin-x/PcPartnerWithRpiPicoW>；固件当前版本 v1.5.0。
+- **项目**：Pico W 电脑状态屏（PcPartnerWithRpiPicoW）。把 1.8 英寸 ST7735S 128×160 SPI TFT 接到 Raspberry Pi Pico W（RP2040，非 Pico 2 W），做成局域网桌面副屏。主机在线时显示 CPU/GPU/内存与 ETH RX/TX（UDP v2 指标包，NOVA 01 单主题）；主机离线超过 3000 ms 自动切到时钟与万年历（UTC+8 时间、公历日期星期、1901–2100 HKO 干支农历、在线天气）。配网走 USB CDC 或 SoftAP（GP15 长按 3 秒），断电保留。仓库地址：<https://github.com/changBin-x/PcPartnerWithRpiPicoW>；固件当前版本 v1.5.0。
 - **技术栈**：
   - 设备端：C + pico-sdk ≥ 2.3.1 + FreeRTOS SMP 双核（Core 0 负责 Wi-Fi/UDP 8765/NTP/HTTPS 天气农历与看门狗，Core 1 独占 ST7735S 10 MHz SPI 切片局部刷屏，每 20 ms 比对脏区）。
   - 主机端：Python 3.10+；`pc_metrics/` 采集与 UDP 广播（Windows 10/11 或 Jetson Orin/Ubuntu 24.04），`companion/` 为 Windows 桌面伴侣（pywebview + PyInstaller + Inno Setup 6）。

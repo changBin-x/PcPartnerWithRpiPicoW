@@ -8,10 +8,10 @@
 - 时钟：PC 墙钟经固件 ntp_service 换算函数（UTC+8）。
 - 天气：注入的模拟数据（标题栏标注）。
 
-键盘：T = 切换主题（真实 theme_switch_advance）
+键盘：T = 回到 NOVA 01（真实 theme_switch_advance）
       F = 暂停/恢复指标广播（演示真实 3 秒断流自动切页）
-      1-5 = 直选主题，ESC = 退出
-      Alt/Ctrl 组合的全局热键（Ctrl+Alt+1-5/T/F）在窗口失焦时也可用
+      1 = 直选 NOVA 01，ESC = 退出
+      Alt/Ctrl 组合的全局热键（Ctrl+Alt+1/T/F）在窗口失焦时也可用
 鼠标：点击底部主题徽章切主题，点击右侧按钮暂停/恢复（远程客户端最稳）
 """
 
@@ -36,7 +36,7 @@ PANEL_SIZE = (DISPLAY_W * PANEL_SCALE, DISPLAY_H * PANEL_SCALE)  # 512x640
 FRAME_BYTES = DISPLAY_W * DISPLAY_H * 3
 UDP_TARGET = ("127.0.0.1", 8765)
 
-THEME_NAMES = ["瑞士大字阶", "复古终端", "便当网格", "工业示波", "战术机甲"]
+THEME_NAMES = ["NOVA 01"]
 
 _state_lock = threading.Lock()
 _latest = {"cpu": None, "ram": None, "gpu": None, "rx": None, "tx": None,
@@ -343,18 +343,18 @@ def draw_hud(dll, screen, font, small, paused: bool,
         screen.blit(small.render(warn, True, (245, 166, 35)),
                     (btn.right + 16, bar.top + 17))
 
-    hint = ("点击徽章切主题 / 点击按钮暂停 · 键盘 1-5 T F ESC · "
-            "全局热键 Ctrl+Alt+1-5 T F")
+    hint = ("点击徽章查看主题 / 点击按钮暂停 · 键盘 1 T F ESC · "
+            "全局热键 Ctrl+Alt+1 T F")
     hint_color = (125, 138, 154) if focused else (245, 166, 35)
     if not focused:
         hint = "键盘未接管（焦点在浏览器）：请点击徽章或按钮操作；" \
-               "也可用全局热键 Ctrl+Alt+1-5 / T / F"
+               "也可用全局热键 Ctrl+Alt+1 / T / F"
     screen.blit(small.render(hint, True, hint_color), (16, bar.top + 52))
     return hits
 
 
 def start_global_hotkeys(cmd_queue: "queue.Queue[str]") -> bool:
-    """注册系统级热键 Ctrl+Alt+1-5 / T / F（不依赖窗口焦点）。
+    """注册系统级热键 Ctrl+Alt+1 / T / F（不依赖窗口焦点）。
 
     远程/网页云电脑客户端经常把键盘焦点留在浏览器侧，窗口内按键会
     被其他程序消费；WM_HOTKEY 是系统级投递，只要云电脑系统收到键盘
@@ -372,11 +372,11 @@ def start_global_hotkeys(cmd_queue: "queue.Queue[str]") -> bool:
     WM_HOTKEY = 0x0312
 
     bindings = {}
-    for i in range(1, 6):
+    for i in range(1, len(THEME_NAMES) + 1):
         bindings[100 + i] = f"theme:{i - 1}"
     bindings[200] = "theme:next"   # T
     bindings[201] = "pause"        # F
-    vk_map = {100 + i: 0x30 + i for i in range(1, 6)}
+    vk_map = {100 + i: 0x30 + i for i in range(1, len(THEME_NAMES) + 1)}
     vk_map[200] = 0x54
     vk_map[201] = 0x46
 
@@ -484,7 +484,7 @@ def main() -> int:
         if arg == "next":
             theme = dll.sim_advance_theme()
         else:
-            theme = int(arg)
+            theme = max(0, min(len(THEME_NAMES) - 1, int(arg)))
             dll.sim_set_theme(theme)
         log(f"[{source}] 主题 -> {THEME_NAMES[theme]}")
 
@@ -525,7 +525,7 @@ def main() -> int:
                 elif hit_key:
                     apply_theme_cmd(hit_key, "点击")
 
-        # 全局热键队列（Ctrl+Alt+1-5/T/F，不依赖窗口焦点）
+        # 全局热键队列（Ctrl+Alt+1/T/F，不依赖窗口焦点）
         while True:
             try:
                 cmd = hotkey_queue.get_nowait()

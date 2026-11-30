@@ -187,29 +187,29 @@ static void test_format_json(void) {
 
   /* mode == 0：处于配网模式（即使 wifi_connected 为 true 也优先报 0）。 */
   snap.ui_mode = kUiModeProvision;
-  snap.theme_id = kThemeScope;
+  snap.theme_id = kThemeNova01;
   snap.wifi_connected = true;
   len = heartbeat_format_json(&snap, kFirmwareVersionString, -58, json,
                               sizeof(json));
   assert(len > 0);
   assert((size_t)len == strlen(json));
-  assert_hbeat_json(json, (int)kThemeScope, "1.5.0", -58, 0);
+  assert_hbeat_json(json, (int)kThemeNova01, "1.5.0", -58, 0);
 
   /* mode == 1：非配网且 Wi-Fi 已连接。 */
   snap.ui_mode = kUiModeDashboard;
-  snap.theme_id = kThemeSwiss;
+  snap.theme_id = kThemeNova01;
   snap.wifi_connected = true;
   len = heartbeat_format_json(&snap, "1.5.0", -58, json, sizeof(json));
   assert(len > 0);
-  assert_hbeat_json(json, (int)kThemeSwiss, "1.5.0", -58, 1);
+  assert_hbeat_json(json, (int)kThemeNova01, "1.5.0", -58, 1);
 
   /* mode == 2：非配网且 Wi-Fi 未连接。 */
   snap.ui_mode = kUiModeClock;
-  snap.theme_id = kThemeHud;
+  snap.theme_id = kThemeNova01;
   snap.wifi_connected = false;
   len = heartbeat_format_json(&snap, "1.5.0", -58, json, sizeof(json));
   assert(len > 0);
-  assert_hbeat_json(json, (int)kThemeHud, "1.5.0", -58, 2);
+  assert_hbeat_json(json, (int)kThemeNova01, "1.5.0", -58, 2);
 
   /* 精确容量边界：cap == len 截断失败且清零，cap == len + 1 成功。 */
   assert((size_t)(len + 1) <= sizeof(exact_buf));

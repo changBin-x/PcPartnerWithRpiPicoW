@@ -1,4 +1,4 @@
-// v2 渲染层回归测试：用内存后端把 10 屏各画一遍，检查底色、文字像素与脏区。
+// NOVA 01 渲染层回归测试：双页 + 配网页的底色、强调色、文字像素与脏区。
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -61,6 +61,17 @@ static int count_ink(int x, int y, int w, int h, uint16_t bg) {
   return total;
 }
 
+/** @brief 统计整屏中等于某颜色的像素数。 */
+static int count_color(uint16_t color) {
+  int total = 0;
+  for (int i = 0; i < kDisplayWidth * kDisplayHeight; ++i) {
+    if (g_frame[i] == color) {
+      ++total;
+    }
+  }
+  return total;
+}
+
 static void fill_snapshot(SystemSnapshot* snap) {
   system_state_init();
   system_state_update_metrics(&(PcMetricsData){.seq = 7,
@@ -94,66 +105,59 @@ static void fill_snapshot(SystemSnapshot* snap) {
   system_state_get_snapshot(snap);
 }
 
-static void test_all_screens_render(void) {
+static void test_both_pages_render(void) {
   SystemSnapshot snap;
   fill_snapshot(&snap);
-  for (int theme = 0; theme < kThemeCount; ++theme) {
-    for (int mode = 0; mode < 2; ++mode) {
-      snap.theme_id = (UiThemeId)theme;
-      snap.ui_mode = (mode == 0) ? kUiModeDashboard : kUiModeClock;
-      memset(g_frame, 0, sizeof(g_frame));
-      CHECK(ui_render_draw_frame(NULL, &snap) == false);
-      DisplayBackend backend = make_backend();
-      CHECK(ui_render_draw_frame(&backend, &snap));
-      const UiThemePalette* palette = ui_theme_get((UiThemeId)theme);
-      /* 底色必须占多数（顶栏等元素会覆盖左上角，不能只看第 0 个像素）。 */
-      int bg_count = 0;
-      int colors = 0;
-      for (int i = 0; i < kDisplayWidth * kDisplayHeight; ++i) {
-        if (g_frame[i] == palette->bg) {
-          ++bg_count;
-        }
-        int seen = 0;
-        for (int j = 0; j < i; ++j) {
-          if (g_frame[j] == g_frame[i]) {
-            seen = 1;
-            break;
-          }
-        }
-        if (!seen) {
-          ++colors;
-        }
-      }
-      CHECK(bg_count >= 200);
-      CHECK(colors >= 4);
-      /* 每屏都必须真的画出东西：整屏不能只剩底色。 */
-      int ink = count_ink(0, 0, kDisplayWidth, kDisplayHeight, palette->bg);
-      CHECK(ink > 200);
-      CHECK(ink < kDisplayWidth * kDisplayHeight);
-    }
+  const UiThemePalette* palette = ui_theme_get(snap.theme_id);
+  for (int mode = 0; mode < 2; ++mode) {
+    snap.ui_mode = (mode == 0) ? kUiModeDashboard : kUiModeClock;
+    memset(g_frame, 0, sizeof(g_frame));
+    DisplayBackend backend = make_backend();
+    CHECK(ui_render_draw_frame(&backend, &snap));
+    /* 底色必须占多数；卡片会覆盖大面积，但纯黑仍应保留足够像素。 */
+    CHECK(count_color(palette->bg) >= 200);
+    CHECK(count_ink(0, 0, kDisplayWidth, kDisplayHeight, palette->bg) > 200);
+    CHECK(count_ink(0, 0, kDisplayWidth, kDisplayHeight, palette->bg) <
+          kDisplayWidth * kDisplayHeight);
   }
 }
 
-static void test_themes_differ(void) {
+static void test_dashboard_uses_nova_accents(void) {
   SystemSnapshot snap;
   fill_snapshot(&snap);
   snap.ui_mode = kUiModeDashboard;
-  uint32_t sums[kThemeCount];
-  for (int theme = 0; theme < kThemeCount; ++theme) {
-    snap.theme_id = (UiThemeId)theme;
-    DisplayBackend backend = make_backend();
-    CHECK(ui_render_draw_frame(&backend, &snap));
-    uint32_t sum = 2166136261u;
-    for (int i = 0; i < kDisplayWidth * kDisplayHeight; ++i) {
-      sum = (sum ^ g_frame[i]) * 16777619u;
-    }
-    sums[theme] = sum;
-  }
-  for (int i = 0; i < kThemeCount; ++i) {
-    for (int j = i + 1; j < kThemeCount; ++j) {
-      CHECK(sums[i] != sums[j]);
-    }
-  }
+  DisplayBackend backend = make_backend();
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  const UiThemePalette* palette = ui_theme_get(snap.theme_id);
+  CHECK(count_color(palette->surface) > 500);
+  CHECK(count_color(palette->line) > 100);
+  CHECK(count_color(palette->accent) > 30);   /* CPU 弧 + 波浪 + UP */
+  CHECK(count_color(palette->accent_2) > 20); /* RAM 弧 + 分段条 + DOWN */
+  CHECK(count_color(palette->warn) == 0);     /* GPU 无效时不画亮蓝 */
+
+  snap.metrics.gpu = 72.0f;
+  snap.metrics.gpu_valid = true;
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  CHECK(count_color(palette->warn) > 20);
+
+  /* RAM 超过 90%：弧与分段条必须改用告警橙红。 */
+  snap.metrics.ram = 95.0f;
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  CHECK(count_color(palette->error) > 10);
+}
+
+static void test_clock_text_visible(void) {
+  SystemSnapshot snap;
+  fill_snapshot(&snap);
+  snap.ui_mode = kUiModeClock;
+  DisplayBackend backend = make_backend();
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  const UiThemePalette* palette = ui_theme_get(snap.theme_id);
+  /* 18 px 时钟大字占用的中段必须有点亮的像素。 */
+  CHECK(count_ink(6, 18, 116, 24, palette->surface) > 80);
+  /* 青色日期与蓝色农历必须出现在卡片内（抗锯齿会让颜色不完全等于纯色）。 */
+  CHECK(count_ink(12, 41, 104, 10, palette->surface) > 5);
+  CHECK(count_ink(12, 57, 104, 8, palette->surface) > 5);
 }
 
 static void test_dirty_regions(void) {
@@ -168,7 +172,7 @@ static void test_dirty_regions(void) {
   CHECK(rects[0].w == kDisplayWidth);
   CHECK(rects[0].h == kDisplayHeight);
   b = a;
-  b.theme_id = kThemeTui;
+  b.theme_id = (UiThemeId)1;
   CHECK(ui_render_collect_dirty_regions(&a, &b, rects, 8) == 1);
   b = a;
   b.ui_mode = kUiModeClock;
@@ -205,92 +209,35 @@ static void test_dirty_regions(void) {
 static void test_stale_weather_renders_old_prefix(void) {
   SystemSnapshot snap;
   fill_snapshot(&snap);
-  snap.theme_id = kThemeSwiss;
   snap.ui_mode = kUiModeClock;
   DisplayBackend backend = make_backend();
-  const UiThemePalette* palette = ui_theme_get(kThemeSwiss);
+  const UiThemePalette* palette = ui_theme_get(snap.theme_id);
 
   snap.weather.is_stale = false;
   CHECK(ui_render_draw_frame(&backend, &snap));
-  uint16_t fresh_band[kDisplayWidth * (kDisplayHeight - 92)];
-  memcpy(fresh_band, &g_frame[92 * kDisplayWidth], sizeof(fresh_band));
+  uint16_t fresh_band[kDisplayWidth * 77];
+  memcpy(fresh_band, &g_frame[80 * kDisplayWidth], sizeof(fresh_band));
 
   snap.weather.is_stale = true;
   CHECK(ui_render_draw_frame(&backend, &snap));
   /* 过期天气仍保留温度大字，仅追加“旧 ”前缀与“缓存”状态。 */
-  CHECK(count_ink(90, 110, 34, 24, palette->bg) > 20);
-  CHECK(memcmp(fresh_band, &g_frame[92 * kDisplayWidth], sizeof(fresh_band)) !=
+  CHECK(count_ink(48, 96, 50, 24, palette->surface) > 20);
+  CHECK(memcmp(fresh_band, &g_frame[80 * kDisplayWidth], sizeof(fresh_band)) !=
         0);
 
-  /* 负温度 "-15" + 长过期天气不得与温度大字重叠。 */
+  /* 负温度 "-80" + 长过期天气不得越界或让整张卡片变空。 */
   snprintf(snap.weather.weather, sizeof(snap.weather.weather),
            "强雷阵雨转暴雨");
-  snap.weather.temperature = -15;
+  snap.weather.temperature = -80;
   snap.weather.is_stale = true;
   CHECK(ui_render_draw_frame(&backend, &snap));
-  const int temp_x = 110 - ui_font_width(24, "-15");
-  CHECK(count_ink(temp_x, 110, 110 - temp_x, 24, palette->bg) > 20);
-  CHECK(count_ink(6, 116, temp_x - 8, 12, palette->bg) > 10);
-  CHECK(count_ink(temp_x - 2, 116, 2, 12, palette->bg) == 0);
-}
+  CHECK(count_ink(48, 96, 70, 24, palette->surface) > 20);
+  CHECK(count_ink(48, 120, 70, 16, palette->surface) > 5);
 
-static void test_scope_and_bento_stale_weather(void) {
-  SystemSnapshot snap;
-  fill_snapshot(&snap);
-  DisplayBackend backend = make_backend();
-
-  /* 示波页 B：!valid 时直接显示“天气暂不可用”，is_stale 时显示“旧 ...”。 */
-  snap.theme_id = kThemeScope;
-  snap.ui_mode = kUiModeClock;
-  const UiThemePalette* scope_p = ui_theme_get(kThemeScope);
-
+  /* 天气无效时必须优雅显示占位，而不是残留上一帧大字。 */
   snap.weather.valid = false;
   CHECK(ui_render_draw_frame(&backend, &snap));
-  CHECK(count_ink(4, 145, 70, 10, scope_p->surface) > 20);
-  uint16_t invalid_band[kDisplayWidth * 18];
-  memcpy(invalid_band, &g_frame[142 * kDisplayWidth], sizeof(invalid_band));
-
-  snap.weather.valid = true;
-  snap.weather.is_stale = false;
-  CHECK(ui_render_draw_frame(&backend, &snap));
-  uint16_t fresh_band[kDisplayWidth * 18];
-  memcpy(fresh_band, &g_frame[142 * kDisplayWidth], sizeof(fresh_band));
-  CHECK(memcmp(invalid_band, fresh_band, sizeof(fresh_band)) != 0);
-
-  snap.weather.is_stale = true;
-  CHECK(ui_render_draw_frame(&backend, &snap));
-  CHECK(memcmp(fresh_band, &g_frame[142 * kDisplayWidth], sizeof(fresh_band)) !=
-        0);
-
-  /* 便当页 B：超长天气 + 极值温度 -80 + is_stale。 */
-  snap.theme_id = kThemeBento;
-  snap.ui_mode = kUiModeClock;
-  const UiThemePalette* bento_p = ui_theme_get(kThemeBento);
-  snprintf(snap.weather.weather, sizeof(snap.weather.weather),
-           "强雷阵雨转大暴雨");
-  snap.weather.temperature = -80;
-  snap.weather.is_stale = false;
-  CHECK(ui_render_draw_frame(&backend, &snap));
-  uint16_t bento_fresh[kDisplayWidth * 62];
-  memcpy(bento_fresh, &g_frame[62 * kDisplayWidth], sizeof(bento_fresh));
-
-  snap.weather.is_stale = true;
-  CHECK(ui_render_draw_frame(&backend, &snap));
-  CHECK(count_ink(69, 78, 50, 14, bento_p->surface) > 10);
-  CHECK(memcmp(bento_fresh, &g_frame[62 * kDisplayWidth],
-               sizeof(bento_fresh)) != 0);
-}
-
-static void test_clock_text_visible(void) {
-  SystemSnapshot snap;
-  fill_snapshot(&snap);
-  snap.theme_id = kThemeSwiss;
-  snap.ui_mode = kUiModeClock;
-  DisplayBackend backend = make_backend();
-  CHECK(ui_render_draw_frame(&backend, &snap));
-  const UiThemePalette* palette = ui_theme_get(kThemeSwiss);
-  /* 时钟大字占用的中段必须有点亮的像素。 */
-  CHECK(count_ink(0, 18, kDisplayWidth, 30, palette->bg) > 80);
+  CHECK(count_ink(48, 108, 70, 30, palette->surface) > 10);
 }
 
 static void test_argument_validation(void) {
@@ -324,9 +271,9 @@ static void test_provision_screen_renders(void) {
   CHECK(ui_render_draw_frame(&backend, &snap));
   CHECK(count_ink(0, 0, kDisplayWidth, kDisplayHeight, palette->bg) > 300);
 
-  /* 热点名卡片 (4,33,120,26) 内部必须真有字形：字阶必须落在有字形块的档位，
-   * 否则 text_fit 会一个字都画不出来，只剩一块空卡片。 */
-  CHECK(count_ink(6, 36, 114, 20, palette->surface) > 20);
+  /* 热点名卡片 (8,38,112,24) 与配对码卡片 (8,80,112,38) 内部必须有字形。 */
+  CHECK(count_ink(12, 42, 100, 16, palette->surface_hi) > 20);
+  CHECK(count_color(palette->accent) > 30);
 
   /* 配网脏区检测：状态文案变化时必须触发重绘。 */
   SystemSnapshot next_snap = snap;
@@ -385,9 +332,7 @@ static void test_font_fallback_on_ascii_only_tier(void) {
   CHECK(fallback_width > 0);
   CHECK(cjk_width == fallback_width);
   CHECK(memcmp(cjk_frame, g_frame, sizeof(g_frame)) == 0);
-  /* 回退字形必须真的落在缓冲里，而不是一片空白。 */
   CHECK(count_ink(0, 0, kDisplayWidth, kDisplayHeight, bg) > 0);
-  /* 宽度查询口径必须与绘制一致。 */
   CHECK(ui_font_width(14, "中") == ui_font_width(14, "?"));
 }
 
@@ -411,12 +356,11 @@ int main(void) {
     fprintf(stderr, "字库初始化失败\n");
     return 1;
   }
-  test_all_screens_render();
-  test_themes_differ();
+  test_both_pages_render();
+  test_dashboard_uses_nova_accents();
+  test_clock_text_visible();
   test_dirty_regions();
   test_stale_weather_renders_old_prefix();
-  test_scope_and_bento_stale_weather();
-  test_clock_text_visible();
   test_argument_validation();
   test_provision_screen_renders();
   test_font_fallback_on_ascii_only_tier();

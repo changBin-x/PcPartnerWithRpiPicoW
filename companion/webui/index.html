@@ -35,7 +35,7 @@
       <button class="railbutton" type="button" id="railWizard">
         <span class="ic">✦</span><span class="lbl">运行向导</span>
       </button>
-      <div class="rfoot">UDP 8765 · 1Hz<br><span class="k">th-</span>sync <span id="railTh">Swiss</span><br><span class="k">@</span>pico-w</div>
+      <div class="rfoot">UDP 8765 · 1Hz<br><span class="k">th-</span>sync <span id="railTh">Nova</span><br><span class="k">@</span>pico-w</div>
     </nav>
 
     <main class="main">
@@ -74,7 +74,7 @@
 
           <div class="grid" style="grid-template-columns:1.25fr 1fr;margin-top:14px">
             <div class="card">
-              <h3 class="ct">屏幕实况<span class="sub" id="dashThName">主题 · 瑞士大字阶</span></h3>
+              <h3 class="ct">屏幕实况<span class="sub" id="dashThName">主题 · NOVA 01</span></h3>
               <div style="display:flex;gap:18px;align-items:center">
                 <div style="width:112px;flex-shrink:0">
                   <div style="border:1px solid #25395f;border-radius:8px;background:#000;padding:4px">
@@ -97,7 +97,7 @@
               <div class="kv"><span class="k">广播地址</span><span class="v" id="dashBcast">--</span></div>
               <div class="kv"><span class="k">最近错误</span><span class="v g" id="dashErr">无</span></div>
               <div class="stack" style="margin-top:14px">
-                <button class="btn primary" type="button" id="qaTheme">换一套屏幕主题</button>
+                <button class="btn primary" type="button" id="qaTheme">查看屏幕主题</button>
                 <button class="btn ghost" type="button" id="qaPause">暂停监控（屏幕切到时钟）</button>
                 <button class="btn ghost" type="button" data-goto="diag">屏幕不亮了？一键诊断</button>
                 <button class="btn ghost" type="button" data-goto="settings">开机自启动与城市设置</button>
@@ -109,17 +109,17 @@
         <section class="view" id="v-device" aria-label="我的屏幕">
           <div class="grid" style="grid-template-columns:340px 1fr;align-items:start">
             <div class="device-shell">
-              <div class="shell-head"><span>PICO-W · 128×160</span><span class="r565" id="shAccent">accent #07f9</span></div>
+              <div class="shell-head"><span>PICO-W · 128×160</span><span class="r565" id="shAccent">accent #00E5FF</span></div>
               <div class="bezel"><canvas id="devCanvas" width="128" height="160"></canvas></div>
               <div class="shell-foot">
-                <span class="tname" id="shTheme">主题 瑞士大字阶</span>
+                <span class="tname" id="shTheme">主题 NOVA 01</span>
                 <span class="syncpill" id="syncPill">等待设备</span>
               </div>
             </div>
 
             <div class="stack">
               <div class="card">
-                <h3 class="ct">屏幕主题<span class="sub">选好立即生效，屏幕会记住</span></h3>
+                <h3 class="ct">屏幕主题<span class="sub">固件内置 NOVA 01 单主题</span></h3>
                 <div class="tgrid" id="themeGrid"></div>
               </div>
 

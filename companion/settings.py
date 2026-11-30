@@ -27,8 +27,8 @@ from . import AUTOSTART_VALUE_NAME
 ALLOWED_REFRESH_SECONDS = frozenset((0.5, 1.0, 2.0))
 # 允许的天气刷新间隔（分钟）。
 ALLOWED_WX_MINUTES = frozenset((15, 30, 60))
-# 界面提供的主题编号范围（0..4，共 5 套主题），越界一律回退 0。
-_ALLOWED_THEMES = frozenset((0, 1, 2, 3, 4))
+# 界面只提供 NOVA 01 单主题（编号 0），越界一律回退 0。
+_ALLOWED_THEMES = frozenset((0,))
 # 当前用户的开机自启动注册表键路径。
 RUN_KEY_PATH = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
 
@@ -59,7 +59,7 @@ class AppSettings:
 
     Attributes:
         autostart: 是否随 Windows 登录自动启动。
-        theme: 设备屏主题编号，取值 0..4（5 套主题）。
+        theme: 设备屏主题编号，当前仅 0（NOVA 01）。
         city: 天气城市设置。
         refresh_s: 指标刷新间隔（秒），取值见 ``ALLOWED_REFRESH_SECONDS``。
         wx_min: 天气刷新间隔（分钟），取值见 ``ALLOWED_WX_MINUTES``。

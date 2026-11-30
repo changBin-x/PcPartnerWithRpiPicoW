@@ -27,22 +27,12 @@ static void assert_rejects_cstr(const char* json) {
 
 static void test_valid_theme(void) {
   UdpControlAction action;
-  const char* json_scope = "{\"c\":\"theme\",\"id\":3}";
-  const char* json_swiss = "{\"c\":\"theme\",\"id\":0}";
-  const char* json_hud = "{\"c\":\"theme\",\"id\":4}";
+  const char* json_nova = "{\"c\":\"theme\",\"id\":0}";
 
   memset(&action, 0x5A, sizeof(action));
-  assert(udp_control_parse(json_scope, strlen(json_scope), &action) == true);
+  assert(udp_control_parse(json_nova, strlen(json_nova), &action) == true);
   assert(action.type == kUdpCtlTheme);
-  assert(action.theme_id == kThemeScope);
-
-  assert(udp_control_parse(json_swiss, strlen(json_swiss), &action) == true);
-  assert(action.type == kUdpCtlTheme);
-  assert(action.theme_id == kThemeSwiss);
-
-  assert(udp_control_parse(json_hud, strlen(json_hud), &action) == true);
-  assert(action.type == kUdpCtlTheme);
-  assert(action.theme_id == kThemeHud);
+  assert(action.theme_id == kThemeNova01);
 }
 
 static void test_valid_wx(void) {
@@ -141,7 +131,7 @@ static void test_invalid_cases(void) {
 
   /* theme 的非法 id 取值与类型。 */
   assert_rejects_cstr("{\"c\":\"theme\",\"id\":-1}");
-  assert_rejects_cstr("{\"c\":\"theme\",\"id\":5}");
+  assert_rejects_cstr("{\"c\":\"theme\",\"id\":1}");
   assert_rejects_cstr("{\"c\":\"theme\",\"id\":1.5}");
   assert_rejects_cstr("{\"c\":\"theme\",\"id\":true}");
   assert_rejects_cstr("{\"c\":\"theme\",\"id\":1e20}");

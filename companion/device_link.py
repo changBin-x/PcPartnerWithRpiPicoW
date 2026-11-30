@@ -44,9 +44,9 @@ HBEAT_ONLINE_TTL_SECONDS = 25.0
 # 后台监听线程发送 probe 的间隔（秒），用于持续刷新在线状态。
 KEEPALIVE_INTERVAL_SECONDS = 10.0
 
-# 主题编号与 mode 取值边界，与固件 system_state / heartbeat 保持一致。
+# 主题编号边界：固件只保留 NOVA 01（编号 0）。
 _THEME_ID_MIN = 0
-_THEME_ID_MAX = 4
+_THEME_ID_MAX = 0
 _MODE_MIN = 0
 _MODE_MAX = 2
 # Wi-Fi RSSI 的合法 dBm 闭区间；0 表示未知/未连接。
@@ -80,7 +80,7 @@ class DeviceStatus:
 
     Attributes:
         online: 最近一次心跳是否仍在 25 秒有效窗口内。
-        theme_id: 设备当前主题编号（0..4）。
+        theme_id: 设备当前主题编号（固定为 0，NOVA 01）。
         fw: 固件版本字符串，例如 ``"1.5.0"``。
         rssi: Wi-Fi 信号强度（dBm）；0 表示未知。
         mode: 0 配网中、1 已连网、2 断线重试。
@@ -527,7 +527,7 @@ class DeviceLink:
         """向设备下发主题切换命令。
 
         Args:
-            theme_id: 主题编号，必须为 0..4 的整数（布尔值不接受）。
+            theme_id: 主题编号，必须为 0（NOVA 01），布尔值不接受。
 
         Raises:
             ValueError: 主题编号类型或范围非法。

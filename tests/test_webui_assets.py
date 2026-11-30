@@ -7,7 +7,7 @@
   高德 Key 输入；
 - 刷新间隔只提供 0.5 / 1 / 2 秒三档，与 ``ALLOWED_REFRESH_SECONDS`` 一致；
 - 网卡、城市、向导与诊断入口使用约定的 DOM ID，供脚本稳定绑定；
-- ``app.js`` 覆盖五套主题、HTML 转义、配对码错误提示与 15 秒配网轮询
+- ``app.js`` 覆盖 NOVA 01 单主题、HTML 转义、配对码错误提示与 15 秒配网轮询
   语义（``mode === 1``）；
 - ``app.js`` 中每个 ``api().<方法>`` 调用都能在 ``companion/app.py`` 的
   ``WebUiBridge`` 上找到同名方法，避免前端调用幽灵 RPC；
@@ -28,8 +28,8 @@ ROOT = Path(__file__).resolve().parent.parent
 WEBUI_DIR = ROOT / "companion" / "webui"
 # HTML 中的空元素：没有结束标签，也不参与闭合配对。
 VOID_TAGS = frozenset(("meta", "link", "input", "br", "img", "hr"))
-# 五套主题的英文标识，顺序与固件 ui_theme.c 一致。
-THEME_NAMES = ("Swiss", "Tui", "Bento", "Scope", "Hud")
+# NOVA 01 单主题的英文标识，与固件 ui_theme.c 一致。
+THEME_NAMES = ("Nova",)
 # 前端必须绑定的全部 WebUiBridge RPC 方法。
 REQUIRED_RPC_METHODS = (
     "get_state",
@@ -210,7 +210,7 @@ class WebUiAssetsTest(unittest.TestCase):
         self.assertEqual(len(re.findall(r'class="wstep(?:\s|")', html)), 4)
 
     def test_app_js_static_contracts(self) -> None:
-        """脚本包含桥接、转义、向导与五主题的关键契约。"""
+        """脚本包含桥接、转义、向导与 NOVA 01 单主题的关键契约。"""
         js = _read_webui("app.js")
         for token in (
             "window.pywebview",
@@ -218,7 +218,7 @@ class WebUiAssetsTest(unittest.TestCase):
             "wThemeGrid",
             "bad_otp",
             "mode === 1",
-            "THEMES.length === 5",
+            "THEMES.length === 1",
         ):
             with self.subTest(token=token):
                 self.assertIn(token, js)

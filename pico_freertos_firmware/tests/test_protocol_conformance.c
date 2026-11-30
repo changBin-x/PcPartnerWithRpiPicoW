@@ -166,7 +166,7 @@ int main(void) {
   /* HBEAT 心跳 JSON 格式化一致性检查（使用 cJSON 对比语义字段）。 */
   SystemSnapshot hb_snap;
   memset(&hb_snap, 0, sizeof(hb_snap));
-  hb_snap.theme_id = kThemeBento;
+  hb_snap.theme_id = kThemeNova01;
   hb_snap.wifi_connected = true;
   hb_snap.ui_mode = kUiModeDashboard;
   char hb_buf[kHeartbeatMaxJsonBytes];

@@ -69,8 +69,8 @@ SINGLE_INSTANCE_MUTEX = r"Local\PcPartnerDesk.SingleInstance"
 _ERROR_ALREADY_EXISTS = 183
 # ShowWindow 的恢复窗口命令。
 _SW_RESTORE = 9
-# 合法主题编号集合（0..4，共 5 套）。
-_THEME_IDS = frozenset(range(5))
+# 合法主题编号集合：固件只保留 NOVA 01（编号 0）。
+_THEME_IDS = frozenset((0,))
 # 守护进程向外暴露的全部 IPC 路由及允许的 HTTP 方法。构造
 # :class:`IpcServer` 时显式注入，不修改 ``companion.ipc`` 的模块级默认表。
 _DAEMON_ROUTES: dict[str, frozenset[str]] = {

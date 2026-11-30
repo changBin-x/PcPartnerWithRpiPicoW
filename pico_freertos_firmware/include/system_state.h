@@ -108,7 +108,7 @@ void system_state_update_clock(const ClockData* clock);
 void system_state_update_lunar(const LunarData* lunar);
 void system_state_update_weather(const WeatherData* weather);
 void system_state_set_wifi_status(bool connected);
-/** @brief 写入当前主题；越界值夹紧到 kThemeSwiss，写入受锁保护。 */
+/** @brief 写入当前主题；越界值夹紧到 kThemeNova01，写入受锁保护。 */
 void system_state_set_theme(UiThemeId theme_id);
 /** @brief 写入配网展示数据并将界面切入 kUiModeProvision。 */
 void system_state_set_provision(const ProvisionUiData* provision);

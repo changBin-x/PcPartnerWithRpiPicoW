@@ -1,4 +1,4 @@
-// 端到端：真实报文 → 解析 → 状态机 → 渲染成图，覆盖五套主题的仪表盘页。
+// 端到端：真实报文 → 解析 → 状态机 → NOVA 01 仪表盘渲染成图。
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -65,7 +65,6 @@ int main(void) {
   CHECK(snap.ui_mode == kUiModeDashboard);
 
   DisplayBackend backend = {"mem", mem_begin, mem_write, mem_end, NULL};
-  uint16_t first_bg = 0;
   for (int theme = 0; theme < kThemeCount; ++theme) {
     system_state_set_theme((UiThemeId)theme);
     system_state_get_snapshot(&snap);
@@ -80,11 +79,6 @@ int main(void) {
       }
     }
     CHECK(bg_count >= 200);
-    if (theme == 0) {
-      first_bg = palette->bg;
-    } else {
-      CHECK(palette->bg != first_bg);
-    }
   }
 
   /* 指标超时后必须回到时钟页。 */

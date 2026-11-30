@@ -35,7 +35,7 @@ _Static_assert(kWifiCredFlashOffset <= kThemeFlashOffset,
  * 读写，只把布局钉死在编译期——字段顺序一变，回读比对就会永远失败。 */
 typedef struct {
   uint32_t magic;      /**< 魔数 */
-  uint8_t theme_id;    /**< 主题索引 0..5 */
+  uint8_t theme_id;    /**< 主题索引，当前仅 0（NOVA 01） */
   uint8_t version;     /**< 结构体版本，当前 1 */
   uint8_t reserved[2]; /**< 保留，必须为 0 */
   uint32_t checksum;   /**< magic ^ (theme_id << 8) ^ version */
@@ -106,7 +106,7 @@ UiThemeId theme_storage_init(void) {
          sizeof(page));
   ThemeConfig config = {0};
   if (!theme_config_parse(page, sizeof(page), &config)) {
-    return kThemeSwiss;
+    return kThemeNova01;
   }
   return config.theme_id;
 }
