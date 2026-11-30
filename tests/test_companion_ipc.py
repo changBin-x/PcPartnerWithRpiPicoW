@@ -338,6 +338,19 @@ class CompanionIpcTests(unittest.TestCase):
             expected = Path(fake_appdata) / "PcPartner" / "ipc.json"
             self.assertEqual(ipc_state_path(), expected)
 
+    def test_ipc_state_path_uses_xdg_on_posix(self):
+        """Linux 下无 APPDATA 时状态文件落在 XDG 配置目录。"""
+        with patch.dict(
+            os.environ,
+            {"APPDATA": "", "XDG_CONFIG_HOME": "/tmp/pcpartner-xdg"},
+        ):
+            expected = (
+                Path("/tmp/pcpartner-xdg") / "PcPartner" / "ipc.json"
+                if os.name != "nt"
+                else Path.home() / "AppData" / "Roaming" / "PcPartner" / "ipc.json"
+            )
+            self.assertEqual(ipc_state_path(), expected)
+
     def test_server_token_is_random_and_long(self):
         """每个服务实例生成独立的 URL 安全随机 Token。"""
         first = IpcServer(self._echo_handler)

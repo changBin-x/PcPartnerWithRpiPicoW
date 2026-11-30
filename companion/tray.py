@@ -8,14 +8,23 @@
 图标使用 Pillow 在 32×32 RGBA 画布上现画：在线时中心圆点为绿色
 ``(74, 222, 128)``，离线或未知时为琥珀色 ``(245, 181, 66)``。颜色与界面
 状态色保持一致，避免托盘与主界面表达冲突。
+
+托盘是可选能力：Linux 无 AppIndicator / Xorg 后端时 ``pystray`` 导入会抛
+``ValueError``，此时控制器退化为无图标空实现，不阻断浏览器界面与监控。
 """
 
 from __future__ import annotations
 
 import threading
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
-import pystray
+try:
+    import pystray
+except (ImportError, OSError, RuntimeError, ValueError):
+    # pystray 在导入阶段就探测后端，gi.require_version 失败会抛 ValueError；
+    # 这类环境仍然要能打开配置页，因此把托盘降级为“无图标”。
+    pystray = None  # type: ignore[assignment]
+
 from PIL import Image, ImageDraw
 
 from . import APP_NAME
@@ -80,7 +89,7 @@ class TrayController:
         on_toggle_autostart: TrayAction,
         is_autostart: TrayQuery,
         on_quit: TrayAction,
-        icon_factory: Optional[Callable[..., pystray.Icon]] = None,
+        icon_factory: Optional[Callable[..., Any]] = None,
     ) -> None:
         """构建菜单并创建托盘图标。
 
@@ -102,6 +111,10 @@ class TrayController:
         self._on_quit = on_quit
         # 无桌面会话时 run() 用该事件替代 pystray 事件循环，保证进程不空转退出。
         self._run_event = threading.Event()
+        self._icon: Optional[Any] = None
+        # 无托盘后端时保留回调与事件，run() 等待 stop()，监控与界面不受影响。
+        if pystray is None:
+            return
 
         menu = pystray.Menu(
             pystray.MenuItem("打开主界面", self._open, default=True),
@@ -119,7 +132,7 @@ class TrayController:
         )
         factory = icon_factory or pystray.Icon
         # 图标初始为离线色；首次探测结果由 watch_loop 异步刷新。
-        self._icon: Optional[pystray.Icon] = factory(
+        self._icon = factory(
             "PcPartnerDesk",
             create_tray_image(False),
             APP_NAME,

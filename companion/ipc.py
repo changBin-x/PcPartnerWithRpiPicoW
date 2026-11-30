@@ -18,9 +18,9 @@
   200 + ``{"ok": false, "error": ...}``；未知异常返回 500 + ``err``，
   只含异常文本，不返回堆栈。
 
-Token 与端口由调用方写入 ``%APPDATA%\\PcPartner\\ipc.json``（路径由
-:func:`ipc_state_path` 提供），供同机界面进程发现服务。该文件属于本机
-状态而非密钥仓库，写入与权限控制由调用方负责。
+Token 与端口由调用方写入 ``PcPartner/ipc.json``（Windows 在 APPDATA，
+Linux 在 XDG 配置目录，路径由 :func:`ipc_state_path` 提供），供同机界面
+进程发现服务。该文件属于本机状态而非密钥仓库，写入与权限控制由调用方负责。
 """
 
 from __future__ import annotations
@@ -59,17 +59,14 @@ _SERVE_POLL_SECONDS = 0.1
 
 
 def ipc_state_path() -> Path:
-    """返回 IPC 状态文件路径 ``%APPDATA%\\PcPartner\\ipc.json``。
-
-    与 :func:`companion.settings.default_settings_path` 保持相同的回退
-    策略：``APPDATA`` 缺失时使用用户目录下的 ``AppData/Roaming``，保证
-    路径始终可构造。
-
-    Returns:
-        IPC 状态文件的绝对路径；不保证文件或父目录已经存在。
-    """
+    """返回 IPC 状态文件路径：Windows 在 APPDATA，Linux 在 XDG 配置目录。"""
     appdata = os.environ.get("APPDATA")
-    base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+    if appdata:
+        base = Path(appdata)
+    elif os.name == "nt":
+        base = Path.home() / "AppData" / "Roaming"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     return base / "PcPartner" / "ipc.json"
 
 

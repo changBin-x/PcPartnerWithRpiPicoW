@@ -1,19 +1,20 @@
-"""设置持久化与开机自启动注册表适配。
+"""设置持久化与开机自启动适配。
 
-设置文件默认位于 ``%APPDATA%\\PcPartner\\settings.json``，采用“整体读写 +
-入口校验”的方式：外部文件内容只在 ``load_settings`` 边界校验一次，校验
-失败或字段非法时回退到安全默认值，内部始终以不可变的 ``AppSettings``
-流转。保存使用临时文件 + ``os.replace`` 的原子替换，避免断电或崩溃留下
-半截 JSON。
+设置文件在 Windows 位于 ``%APPDATA%\\PcPartner\\settings.json``，在 Linux
+位于 ``$XDG_CONFIG_HOME/PcPartner/settings.json``，采用“整体读写 + 入口
+校验”的方式：外部文件内容只在 ``load_settings`` 边界校验一次，校验失败
+或字段非法时回退到安全默认值，内部始终以不可变的 ``AppSettings`` 流转。
+保存使用临时文件 + ``os.replace`` 的原子替换，避免半截 JSON。
 
-开机自启动通过 ``HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run``
-实现，无需管理员权限，仅对当前用户生效。注册表访问被抽象为
+开机自启动在 Windows 通过 ``HKCU\\...\\Run``，在 Linux 通过 XDG
+``autostart/*.desktop``，均只对当前用户生效。访问被抽象为
 ``RegistryAdapter`` 协议，测试可用内存假实现替代，不触碰真实注册表。
 """
 
 import json
 import math
 import os
+import shlex
 import sys
 import tempfile
 from dataclasses import asdict, dataclass, replace
@@ -21,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, Protocol
 
-from . import AUTOSTART_VALUE_NAME
+from . import APP_NAME, AUTOSTART_VALUE_NAME
 
 # 允许的刷新间隔（秒）。界面只提供这三档，避免用户输入任意值拖垮设备。
 ALLOWED_REFRESH_SECONDS = frozenset((0.5, 1.0, 2.0))
@@ -145,17 +146,78 @@ class _WinRegRunAdapter:
             return
 
 
+class _XdgAutostartAdapter:
+    """基于 ``~/.config/autostart`` 的 Linux 自启动适配器。"""
+
+    def _desktop_path(self, value_name: str) -> Path:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        return base / "autostart" / f"{value_name}.desktop"
+
+    def get(self, value_name: str) -> Optional[str]:
+        """读取已启用的 ``Exec`` 行；文件不存在或已隐藏时返回 ``None``。"""
+        try:
+            text = self._desktop_path(value_name).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        for line in text.splitlines():
+            if line.startswith("Exec="):
+                return line[5:] if "Hidden=true" not in text else None
+        return None
+
+    def set(self, value_name: str, value: str) -> None:
+        """写入 XDG 自启动项；使用临时文件替换，避免半截文件。"""
+        target = self._desktop_path(value_name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        project_root = Path(__file__).resolve().parent.parent
+        text = (
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            f"Name={APP_NAME}\n"
+            f"Exec={value}\n"
+            f"Path={project_root}\n"
+            "Hidden=false\n"
+            "NoDisplay=false\n"
+            "X-GNOME-Autostart-enabled=true\n"
+        )
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f"{target.name}.", suffix=".tmp", dir=str(target.parent)
+        )
+        temp_path = Path(temp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+            os.replace(temp_path, target)
+        except BaseException:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+            raise
+
+    def delete(self, value_name: str) -> None:
+        """删除自启动项；不存在时静默忽略。"""
+        try:
+            self._desktop_path(value_name).unlink()
+        except FileNotFoundError:
+            return
+
+
+def _default_autostart_adapter() -> RegistryAdapter:
+    """Windows 用注册表，Linux 用 XDG 自启动目录。"""
+    if os.name == "nt":
+        return _WinRegRunAdapter()
+    return _XdgAutostartAdapter()
+
+
 def default_settings_path() -> Path:
-    """返回默认设置文件路径 ``%APPDATA%\\PcPartner\\settings.json``。
-
-    ``APPDATA`` 缺失时（例如非标准 Windows 环境）回退到用户目录下的
-    ``AppData/Roaming``，保证路径始终可构造。
-
-    Returns:
-        默认设置文件的绝对路径；不保证文件或父目录已经存在。
-    """
+    """返回设置文件路径：Windows 在 APPDATA，Linux 在 XDG 配置目录。"""
     appdata = os.environ.get("APPDATA")
-    base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+    if appdata:
+        base = Path(appdata)
+    elif os.name == "nt":
+        base = Path.home() / "AppData" / "Roaming"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     return base / "PcPartner" / "settings.json"
 
 
@@ -363,12 +425,12 @@ def get_autostart(*, registry: Optional[RegistryAdapter] = None) -> bool:
     """查询当前用户是否已登记开机自启动。
 
     Args:
-        registry: 注册表适配器；``None`` 时使用真实 Windows 注册表。
+        registry: 自启动适配器；``None`` 时按平台选择注册表或 XDG 目录。
 
     Returns:
-        存在 ``PcPartnerDesk`` 注册表值时为 ``True``。
+        存在 ``PcPartnerDesk`` 自启动项时为 ``True``。
     """
-    adapter = registry if registry is not None else _WinRegRunAdapter()
+    adapter = registry if registry is not None else _default_autostart_adapter()
     return adapter.get(AUTOSTART_VALUE_NAME) is not None
 
 
@@ -380,18 +442,22 @@ def set_autostart(
 ) -> None:
     """开启或关闭当前用户的开机自启动。
 
-    开启时把可执行文件路径用英文双引号包裹后写入 Run 键，兼容带空格的
-    安装目录；关闭时删除该注册表值，不存在也视为成功。
+    Windows 写入注册表 Run 键；Linux 写入 XDG ``autostart`` 目录中的
+    ``PcPartnerDesk.desktop``。
 
     Args:
         enabled: ``True`` 表示登记自启动，``False`` 表示移除。
-        exe_path: 可执行文件路径；``None`` 时使用当前解释器路径。
-        registry: 注册表适配器；``None`` 时使用真实 Windows 注册表。
+        exe_path: 可执行文件路径；``None`` 时使用当前解释器。
+        registry: 自启动适配器；``None`` 时按平台选择。
     """
-    adapter = registry if registry is not None else _WinRegRunAdapter()
+    adapter = registry if registry is not None else _default_autostart_adapter()
     if not enabled:
         adapter.delete(AUTOSTART_VALUE_NAME)
         return
 
     executable = exe_path if exe_path is not None else sys.executable
-    adapter.set(AUTOSTART_VALUE_NAME, f'"{executable}"')
+    if isinstance(adapter, _XdgAutostartAdapter) and exe_path is None:
+        value = f"{shlex.quote(executable)} -m companion.app"
+    else:
+        value = f'"{executable}"'
+    adapter.set(AUTOSTART_VALUE_NAME, value)

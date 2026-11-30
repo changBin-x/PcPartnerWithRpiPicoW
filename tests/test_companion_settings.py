@@ -3,10 +3,11 @@
 覆盖三类场景：
 1. 默认值生成与 JSON 保存/读取的往返一致性；
 2. 非法取值（越界、布尔冒充整数、NaN/Inf、损坏文件）的安全回退；
-3. 通过注册表适配器协议实现开机自启动的开关（用内存假实现替代真实注册表）。
+3. 通过适配器协议实现开机自启动的开关（Windows 注册表 / Linux XDG 目录，用假实现替代真实系统）。
 """
 
 import json
+import os
 import tempfile
 import unittest
 from dataclasses import replace
@@ -14,6 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from companion import AUTOSTART_VALUE_NAME
+from companion import settings as companion_settings
 from companion.settings import (
     ALLOWED_REFRESH_SECONDS,
     ALLOWED_WX_MINUTES,
@@ -249,6 +251,40 @@ class CompanionSettingsTests(unittest.TestCase):
 
         self.assertIsNone(registry.get(AUTOSTART_VALUE_NAME))
         self.assertFalse(get_autostart(registry=registry))
+
+    def test_default_settings_path_uses_xdg_config_home(self):
+        """Linux 下 APPDATA 缺失时使用 XDG 配置目录，保留 Windows 行为。"""
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"APPDATA": "", "XDG_CONFIG_HOME": tmp}
+        ):
+            expected = (
+                Path(tmp) / "PcPartner" / "settings.json"
+                if os.name != "nt"
+                else Path.home() / "AppData" / "Roaming" / "PcPartner" / "settings.json"
+            )
+            self.assertEqual(companion_settings.default_settings_path(), expected)
+
+    def test_xdg_autostart_adapter_round_trip(self):
+        """Linux 自启动写入 XDG desktop 文件并可完整删除。"""
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": tmp}
+        ):
+            adapter = companion_settings._XdgAutostartAdapter()
+            command = "/usr/bin/python3 -m companion.app"
+
+            self.assertFalse(get_autostart(registry=adapter))
+            adapter.set(AUTOSTART_VALUE_NAME, command)
+
+            target = (
+                Path(tmp) / "autostart" / f"{AUTOSTART_VALUE_NAME}.desktop"
+            )
+            self.assertTrue(target.is_file())
+            self.assertIn(f"Exec={command}", target.read_text(encoding="utf-8"))
+            self.assertTrue(get_autostart(registry=adapter))
+
+            adapter.delete(AUTOSTART_VALUE_NAME)
+            self.assertFalse(target.exists())
+            self.assertFalse(get_autostart(registry=adapter))
 
 
 if __name__ == "__main__":

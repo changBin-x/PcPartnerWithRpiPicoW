@@ -416,6 +416,23 @@ class CompanionAppTests(unittest.TestCase):
         controller.stop()
         controller.stop()
 
+    def test_tray_unavailable_degrades_without_blocking(self) -> None:
+        """无 AppIndicator 后端时控制器退化为无图标，不阻断启动与退出。"""
+        with patch.object(companion_tray, "pystray", None):
+            controller = companion_tray.TrayController(
+                on_open=lambda: None,
+                on_toggle_pause=lambda: None,
+                is_paused=lambda: False,
+                on_toggle_autostart=lambda: None,
+                is_autostart=lambda: False,
+                on_quit=lambda: None,
+            )
+            self.assertIsNone(controller._icon)
+            controller.set_online(True)
+            controller.refresh_menu()
+            controller.stop()
+            self.assertTrue(controller._run_event.is_set())
+
     def test_stop_terminates_running_ui_process(self) -> None:
         """``stop`` 对仍在运行的界面子进程执行 terminate 并限时等待。"""
         daemon = self._make_daemon()
@@ -454,12 +471,8 @@ class CompanionAppTests(unittest.TestCase):
             barrier.wait()
             results.append(daemon.spawn_or_focus_ui())
 
-        expected_flags = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            if os.name == "nt"
-            else 0
-        )
-        with patch.object(
+        expected_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        with patch.object(companion_app, "_native_ui", return_value=True), patch.object(
             companion_app.subprocess, "Popen", return_value=process
         ) as popen, patch.object(
             companion_app, "_bring_ui_to_foreground", return_value=True
@@ -474,6 +487,22 @@ class CompanionAppTests(unittest.TestCase):
         popen.assert_called_once()
         self.assertEqual(popen.call_args.kwargs["creationflags"], expected_flags)
         self.assertIs(daemon._ui_process, process)
+
+    def test_spawn_or_focus_ui_reuses_browser_server_on_linux(self) -> None:
+        """Linux 下重复打开界面复用同一个浏览器服务，不创建界面子进程。"""
+        daemon = self._make_daemon()
+        server = Mock()
+
+        with patch.object(companion_app, "_native_ui", return_value=False), patch.object(
+            companion_app, "WebUiServer", return_value=server
+        ) as factory, patch.object(companion_app.subprocess, "Popen") as popen:
+            self.assertTrue(daemon.spawn_or_focus_ui())
+            self.assertTrue(daemon.spawn_or_focus_ui())
+
+        factory.assert_called_once()
+        server.start.assert_called_once_with()
+        self.assertEqual(server.open.call_count, 2)
+        popen.assert_not_called()
 
     def test_tray_menu_items_callbacks_and_set_online(self) -> None:
         """托盘菜单文案、勾选回调、动作回调与图标切换均按状态工作。"""
@@ -598,7 +627,7 @@ class CompanionAppTests(unittest.TestCase):
         tray = Mock()
         watcher = Mock()
 
-        with patch.object(
+        with patch.object(companion_app, "_native_ui", return_value=True), patch.object(
             companion_app, "acquire_single_instance", return_value=42
         ), patch.object(
             companion_app, "release_single_instance"

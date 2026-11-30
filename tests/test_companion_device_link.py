@@ -897,6 +897,57 @@ class SoftapWifiHelperTests(unittest.TestCase):
         self.assertFalse(Path(netsh.profile_path).exists())
         self.assertFalse(any(call[:2] == ["wlan", "disconnect"] for call in netsh.calls))
 
+    def test_nmcli_switch_and_restore_on_linux(self):
+        """Ubuntu 下用 nmcli 检测网卡、连接热点并回连原网络。"""
+        nmcli = FakeNetsh(
+            [
+                NetshReply(0, "wlan0:wifi\n"),
+                NetshReply(0, "Home-2.4G:802-11-wireless\n"),
+                NetshReply(0, "wlan0:wifi\n"),
+                NetshReply(0, "Home-2.4G:802-11-wireless\n"),
+                NetshReply(0, ""),
+                NetshReply(0, "wlan0:wifi\n"),
+                NetshReply(0, ""),
+            ]
+        )
+        helper = SoftapWifiHelper(nmcli_fn=nmcli, windows=False)
+
+        self.assertEqual(helper.has_wifi_adapter(), (True, "Home-2.4G"))
+        result = helper.connect_softap("桌面伴侣-ABCD")
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["previous_ssid"], "Home-2.4G")
+        self.assertIn(
+            ["device", "wifi", "connect", "桌面伴侣-ABCD"], nmcli.calls
+        )
+
+        nmcli.calls.clear()
+        helper.cleanup_and_restore("桌面伴侣-ABCD", "Home-2.4G")
+        self.assertEqual(
+            nmcli.calls[-1], ["connection", "up", "Home-2.4G"]
+        )
+
+    def test_nmcli_connect_failure_restores_previous_network(self):
+        """连接设备热点失败时立即回连原网络。"""
+        nmcli = FakeNetsh(
+            [
+                NetshReply(0, "wlan0:wifi\n"),
+                NetshReply(0, "Home-2.4G:802-11-wireless\n"),
+                NetshReply(1, "", "nmcli: connection failed"),
+                NetshReply(0, "wlan0:wifi\n"),
+                NetshReply(0, ""),
+            ]
+        )
+        helper = SoftapWifiHelper(nmcli_fn=nmcli, windows=False)
+
+        result = helper.connect_softap("桌面伴侣-ABCD")
+
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["manual_required"])
+        self.assertEqual(
+            nmcli.calls[-1], ["connection", "up", "Home-2.4G"]
+        )
+
     def test_cleanup_and_restore_tolerates_netsh_failures(self):
         """cleanup_and_restore 逐步容错，并在有旧网络时回连。"""
         netsh = FlakyNetsh()

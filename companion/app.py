@@ -1,14 +1,15 @@
-"""桌面伴侣双进程入口：常驻守护进程 + 按需拉起的 pywebview 界面。
+"""桌面伴侣入口：常驻守护进程 + 按需打开的配置界面。
 
 进程模型：
 
-* **守护进程**（默认模式）持有单实例互斥量、指标采集线程、设备链路、
-  天气服务与本地回环 IPC，并常驻系统托盘；关闭主窗口只销毁界面进程，
-  不中断监控。
-* **界面进程**（``--ui``）由守护进程通过 ``--ui`` 子进程拉起，从环境变量
+* **守护进程**（默认模式）持有指标采集线程、设备链路、天气服务与本地
+  回环 IPC，并常驻系统托盘；关闭主窗口不中断监控。
+* **Windows 界面进程**（``--ui``）由守护进程拉起，从环境变量
   ``PCPARTNER_IPC_PORT`` / ``PCPARTNER_IPC_TOKEN`` 取得 IPC 地址，用
   pywebview 承载前端页面，所有业务调用经 :class:`WebUiBridge` 转发到
   IPC，不在界面进程内直接访问设备。
+* **Linux 浏览器界面**由守护进程内的回环 HTTP 服务承载，直接调用默认
+  浏览器打开；不依赖 pywebview / WebKitGTK，也不产生界面子进程。
 
 安全与稳健性要点：
 
@@ -37,9 +38,13 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-import webview
+try:
+    import webview
+except ImportError:
+    webview = None
 
 from . import APP_NAME
+from .browser_ui import WebUiServer
 from .city_db import CityDatabase, CityEntry, load_city_database, resource_path
 from .device_link import (
     DeviceLink,
@@ -69,6 +74,12 @@ SINGLE_INSTANCE_MUTEX = r"Local\PcPartnerDesk.SingleInstance"
 _ERROR_ALREADY_EXISTS = 183
 # ShowWindow 的恢复窗口命令。
 _SW_RESTORE = 9
+
+
+def _native_ui() -> bool:
+    """Windows 使用 pywebview 独立进程，其余平台使用浏览器界面。"""
+    return os.name == "nt"
+
 # 合法主题编号集合：固件只保留 NOVA 01（编号 0）。
 _THEME_IDS = frozenset((0,))
 # 守护进程向外暴露的全部 IPC 路由及允许的 HTTP 方法。构造
@@ -443,6 +454,7 @@ class CompanionDaemon:
         self._stopped = False
         self._tray: Optional[TrayController] = None
         self._ui_process: Optional[Any] = None
+        self._web_ui: Optional[WebUiServer] = None
 
         self._city_entry = self._resolve_city_entry(self._settings.city)
         self._configure_weather()
@@ -532,6 +544,10 @@ class CompanionDaemon:
             self._metrics.stop()
             self._device.close()
         finally:
+            web_ui = self._web_ui
+            self._web_ui = None
+            if web_ui is not None:
+                web_ui.stop()
             _remove_ipc_state()
 
     def _terminate_ui_process(self) -> None:
@@ -570,18 +586,28 @@ class CompanionDaemon:
             return
 
     def spawn_or_focus_ui(self) -> bool:
-        """拉起界面子进程，或把已在运行的界面窗口前置。
+        """打开配置界面：Windows 拉起 pywebview 进程，Linux 打开浏览器。
 
-        整个“检查已存在进程 + 拉起新进程 + 记录句柄”过程由
-        ``_ui_spawn_lock`` 串行化，因此托盘连点与 ``/api/window/show``
-        并发调用最多只会创建一个界面进程。
+        整个“检查 + 打开 + 记录”过程由 ``_ui_spawn_lock`` 串行化。Linux 下
+        浏览器界面由守护进程内的回环 HTTP 服务承载，因此不需要 pywebview
+        或 WebKitGTK，也不产生界面子进程。
 
         Returns:
-            ``True`` 表示界面进程已存在（已尝试前置）或成功拉起；``False``
-            仅表示子进程启动失败。窗口前置是否被操作系统接受不影响返回值，
-            因为界面进程本身已经可用。
+            ``True`` 表示界面已打开或已在运行；``False`` 仅表示 Windows
+            界面子进程启动失败。
         """
         with self._ui_spawn_lock:
+            if not _native_ui():
+                if self._web_ui is None:
+                    self._web_ui = WebUiServer(
+                        resource_path("companion/webui"),
+                        self._ipc.port,
+                        self._ipc.token,
+                    )
+                    self._web_ui.start()
+                self._web_ui.open()
+                return True
+
             with self._lock:
                 process = self._ui_process
             if process is not None and process.poll() is None:
@@ -599,7 +625,7 @@ class CompanionDaemon:
                 command = [sys.executable, "-m", "companion.app", "--ui"]
             creationflags = (
                 getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-                if os.name == "nt"
+                if _native_ui()
                 else 0
             )
             try:
@@ -1265,6 +1291,12 @@ def run_ui() -> int:
     Returns:
         成功启动返回 ``0``；端口或 Token 缺失 / 非法时返回 ``2``。
     """
+    if webview is None:
+        print(
+            "pywebview 不可用；在 Ubuntu 桌面请直接运行 python3 -m companion.app",
+            file=sys.stderr,
+        )
+        return 2
     port_raw = os.environ.get("PCPARTNER_IPC_PORT", "")
     token = os.environ.get("PCPARTNER_IPC_TOKEN", "")
     try:
@@ -1302,7 +1334,7 @@ def run_daemon(*, no_ui: bool = False) -> int:
         正常退出返回 ``0``；已有实例时唤醒其窗口后同样返回 ``0``。
     """
     handle: Optional[int] = None
-    if os.name == "nt":
+    if _native_ui():
         handle = acquire_single_instance()
         if handle is None:
             _wake_existing_ui()

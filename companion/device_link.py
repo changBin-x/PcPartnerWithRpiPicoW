@@ -9,10 +9,11 @@
   发出时刻，再发 ``{"c":"probe"}``；只有“序号增加且收到时刻不早于探测
   时刻”的 HBEAT 才算本次探测成功，缓存 25 秒内的在线状态不能冒充应答。
 * **双通道配网**：USB CDC（Raspberry Pi VID ``0x2E8A``）走 ``@PRV:`` 行
-  协议；SoftAP 通道由 :class:`SoftapWifiHelper` 调用 ``netsh`` 切换热点，
-  所有外部命令都以参数列表传递，不经过 shell，避免命令注入。
-* **可测试性**：套接字、时钟、串口工厂、netsh 执行器全部可注入；测试
-  不需要真实网络、串口或无线网卡。
+  协议；SoftAP 通道由 :class:`SoftapWifiHelper` 在 Windows 调用 ``netsh``、
+  在 Ubuntu 调用 ``nmcli`` 切换热点，所有外部命令都以参数列表传递，
+  不经过 shell，避免命令注入。
+* **可测试性**：套接字、时钟、串口工厂、netsh / nmcli 执行器全部可注入；
+  测试不需要真实网络、串口或无线网卡。
 
 安全边界：本模块只发送免鉴权的状态/主题/天气/配网指令，不实现任何
 远程恢复出厂能力；Wi-Fi 凭据仅在用户主动调用 USB 或 SoftAP 通道时下发。
@@ -983,6 +984,19 @@ def _default_netsh(args: list[str]) -> subprocess.CompletedProcess:
     )
 
 
+def _default_nmcli(args: list[str]) -> subprocess.CompletedProcess:
+    """执行一次 ``nmcli`` 命令（Linux NetworkManager）。"""
+    return subprocess.run(
+        ["nmcli", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=_NETSH_TIMEOUT_SECONDS,
+        check=False,
+    )
+
+
 def _build_wlan_profile_xml(ap_ssid: str) -> str:
     """生成 Windows 开放网络 WLANProfile XML。
 
@@ -1023,43 +1037,66 @@ def _build_wlan_profile_xml(ap_ssid: str) -> str:
     )
 
 
-def _netsh_error_message(result: Optional[subprocess.CompletedProcess]) -> str:
-    """从 netsh 返回值中提取一行可读错误，供向导展示。"""
+def _netsh_error_message(
+    result: Optional[subprocess.CompletedProcess], command: str = "netsh"
+) -> str:
+    """从命令行返回值中提取一行可读错误，供向导展示。"""
     if result is None:
-        return "netsh 调用失败"
+        return f"{command} 调用失败"
     for stream in (getattr(result, "stderr", ""), getattr(result, "stdout", "")):
         text = (stream or "").strip()
         if text:
             return text.splitlines()[-1][:200]
-    return f"netsh 返回码 {getattr(result, 'returncode', '?')}"
+    return f"{command} 返回码 {getattr(result, 'returncode', '?')}"
 
 
 class SoftapWifiHelper:
-    """SoftAP 切网编排：检测无线网卡、导入开放热点配置并恢复原网络。
+    """SoftAP 切网编排：检测无线网卡、连接设备热点并恢复原网络。
 
-    所有命令都通过 :func:`_default_netsh` 以参数列表执行，不拼接 shell
-    字符串；热点名会经过 XML 转义与 UTF-8 十六进制编码，避免特殊字符
-    造成配置文件注入或乱码。
+    Windows 用 ``netsh`` 临时导入开放网络配置；Ubuntu 用 ``nmcli`` 直接
+    连接。所有命令都以参数列表执行，不拼接 shell 字符串；Windows 的热点名
+    还会经过 XML 转义与 UTF-8 十六进制编码，避免配置文件注入或乱码。
     """
 
-    def __init__(self, *, netsh_fn: Optional[NetshRunner] = None) -> None:
+    def __init__(
+        self,
+        *,
+        netsh_fn: Optional[NetshRunner] = None,
+        nmcli_fn: Optional[NetshRunner] = None,
+        windows: Optional[bool] = None,
+    ) -> None:
         """创建 helper。
 
         Args:
-            netsh_fn: 可选 netsh 执行器，默认 :func:`_default_netsh`。
+            netsh_fn: 可选 netsh 执行器，显式传入即按 Windows 路径工作。
+            nmcli_fn: 可选 nmcli 执行器，默认 :func:`_default_nmcli`。
+            windows: 显式指定平台；默认按当前系统与注入的执行器判断。
         """
+        self._windows = (
+            windows
+            if windows is not None
+            else (netsh_fn is not None or os.name == "nt")
+        )
         self._netsh: NetshRunner = netsh_fn or _default_netsh
+        self._nmcli: NetshRunner = nmcli_fn or _default_nmcli
 
     def has_wifi_adapter(self) -> tuple[bool, str]:
         """检测本机是否有无线网卡，并返回当前连接的 SSID。
 
-        解析 ``netsh wlan show interfaces``：``SSID`` 行提供当前网络，
+        Ubuntu 解析 ``nmcli -t -f DEVICE,TYPE device status`` 与活动连接；
+        Windows 解析 ``netsh wlan show interfaces``：``SSID`` 行提供当前网络，
         ``BSSID`` 行必须排除；中文/英文“没有无线接口”提示与非零返回码
         都视为无网卡。有线网卡不会出现在该命令输出中。
 
         Returns:
             ``(是否有无线网卡, 当前 SSID)``；未连接时 SSID 为空串。
         """
+        if not self._windows:
+            device = self._nmcli_wifi_device()
+            if not device:
+                return False, ""
+            return True, self._nmcli_active_connection()
+
         result = self._run_netsh(["wlan", "show", "interfaces"])
         if result is None or getattr(result, "returncode", 1) != 0:
             return False, ""
@@ -1125,6 +1162,9 @@ class SoftapWifiHelper:
             raise ValueError("热点名称的 UTF-8 长度不能超过 32 字节")
         if any(ord(char) < 0x20 for char in ap_ssid):
             raise ValueError("热点名称不能包含控制字符")
+
+        if not self._windows:
+            return self._nmcli_connect_softap(ap_ssid)
 
         adapter_present, previous_ssid = self.has_wifi_adapter()
         if not adapter_present:
@@ -1224,6 +1264,9 @@ class SoftapWifiHelper:
         """
         if not isinstance(ap_ssid, str) or not ap_ssid:
             return
+        if not self._windows:
+            self._nmcli_cleanup_and_restore(ap_ssid, previous_ssid)
+            return
         self._run_netsh(["wlan", "disconnect"])
         self._run_netsh(["wlan", "delete", "profile", f"name={ap_ssid}"])
         if (
@@ -1240,6 +1283,69 @@ class SoftapWifiHelper:
                 ]
             )
 
+    def _nmcli_wifi_device(self) -> str:
+        """返回第一个 Wi-Fi 设备名（如 ``wlan0``）。"""
+        result = self._run_nmcli(["-t", "-f", "DEVICE,TYPE", "device", "status"])
+        if result is None or getattr(result, "returncode", 1) != 0:
+            return ""
+        for line in (getattr(result, "stdout", "") or "").splitlines():
+            fields = line.strip().split(":", 1)
+            if len(fields) == 2 and fields[1].strip() == "wifi":
+                return fields[0].strip()
+        return ""
+
+    def _nmcli_active_connection(self) -> str:
+        """返回当前活动的无线连接名，可直接用于 ``nmcli connection up``。"""
+        result = self._run_nmcli(
+            ["-t", "-f", "NAME,TYPE", "connection", "show", "--active"]
+        )
+        if result is None or getattr(result, "returncode", 1) != 0:
+            return ""
+        for line in (getattr(result, "stdout", "") or "").splitlines():
+            fields = line.strip().split(":", 1)
+            if len(fields) == 2 and fields[1].strip() == "802-11-wireless":
+                return fields[0].strip()
+        return ""
+
+    def _nmcli_connect_softap(self, ap_ssid: str) -> dict[str, Any]:
+        """用 nmcli 连接开放的设备热点。"""
+        device = self._nmcli_wifi_device()
+        if not device:
+            return {
+                "ok": False,
+                "manual_required": True,
+                "previous_ssid": "",
+                "message": "未检测到无线网卡，请手动连接设备热点",
+            }
+        previous_ssid = self._nmcli_active_connection()
+        result = self._run_nmcli(["device", "wifi", "connect", ap_ssid])
+        if result is None or getattr(result, "returncode", 1) != 0:
+            self._nmcli_cleanup_and_restore(ap_ssid, previous_ssid)
+            return {
+                "ok": False,
+                "manual_required": False,
+                "previous_ssid": previous_ssid,
+                "message": "连接设备热点失败：" + _netsh_error_message(result, "nmcli"),
+            }
+        return {
+            "ok": True,
+            "manual_required": False,
+            "previous_ssid": previous_ssid,
+            "message": "已连接设备热点，请继续配网",
+        }
+
+    def _nmcli_cleanup_and_restore(
+        self, ap_ssid: str, previous_ssid: str
+    ) -> None:
+        """回连原 Wi-Fi；没有原网络时只断开设备热点。"""
+        device = self._nmcli_wifi_device()
+        if not device:
+            return
+        if previous_ssid and previous_ssid != ap_ssid:
+            self._run_nmcli(["connection", "up", previous_ssid])
+        else:
+            self._run_nmcli(["device", "disconnect", device])
+
     def _run_netsh(
         self,
         args: list[str],
@@ -1247,5 +1353,15 @@ class SoftapWifiHelper:
         """执行 netsh 并把可恢复的进程错误折叠为 ``None``。"""
         try:
             return self._netsh(args)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def _run_nmcli(
+        self,
+        args: list[str],
+    ) -> Optional[subprocess.CompletedProcess]:
+        """执行 nmcli 并把可恢复的进程错误折叠为 ``None``。"""
+        try:
+            return self._nmcli(args)
         except (OSError, subprocess.SubprocessError):
             return None
