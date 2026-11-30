@@ -16,7 +16,8 @@ CONTEXT.md
 .scratch/
 .mcp/
 .temp/
-.workbuddy
+.workbuddy/
+.codebuddy/
 # 固件构建产物
 pico_freertos_firmware/tests/build/
 pico_freertos_firmware/tests/build_*/
