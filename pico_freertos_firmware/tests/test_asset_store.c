@@ -37,8 +37,10 @@ static void test_lunar_table(void) {
 static void test_certificates(void) {
   const AssetBlob* amap = asset_store_amap_root_ca();
   const AssetBlob* hko = asset_store_hko_root_ca();
+  const AssetBlob* weather = asset_store_weather_root_ca();
   assert(amap != NULL && amap->data != NULL && amap->size > 0u);
   assert(hko != NULL && hko->data != NULL && hko->size > 0u);
+  assert(weather != NULL && weather->data != NULL && weather->size > 0u);
   /* PEM 必须以文件头开始，且 data[size] 恒为 NUL，否则 mbedTLS 解析会失败。 */
   static const char kBegin[] = "-----BEGIN CERTIFICATE-----";
   assert(amap->size > sizeof(kBegin));
@@ -47,7 +49,19 @@ static void test_certificates(void) {
   assert(hko->size > sizeof(kBegin));
   assert(memcmp(hko->data, kBegin, sizeof(kBegin) - 1) == 0);
   assert(hko->data[hko->size] == '\0');
-  printf("PASS: 根证书 amap=%zu 字节 hko=%zu 字节\n", amap->size, hko->size);
+  assert(weather->size > sizeof(kBegin));
+  assert(memcmp(weather->data, kBegin, sizeof(kBegin) - 1) == 0);
+  assert(weather->data[weather->size] == '\0');
+  /* 天气根证书含两张 PEM（ISRG Root X2 + GTS Root R4）。 */
+  size_t pem_count = 0;
+  for (size_t i = 0; i + sizeof(kBegin) - 1 <= weather->size; ++i) {
+    if (memcmp(weather->data + i, kBegin, sizeof(kBegin) - 1) == 0) {
+      ++pem_count;
+    }
+  }
+  assert(pem_count == 2);
+  printf("PASS: 根证书 amap=%zu 字节 hko=%zu 字节 weather=%zu 字节(%zu 张)\n",
+         amap->size, hko->size, weather->size, pem_count);
 }
 
 int main(void) {
@@ -56,6 +70,7 @@ int main(void) {
   assert(asset_store_lunar_table() == NULL);
   assert(asset_store_amap_root_ca() == NULL);
   assert(asset_store_hko_root_ca() == NULL);
+  assert(asset_store_weather_root_ca() == NULL);
 
   assert(asset_store_init());
   test_font_cn();

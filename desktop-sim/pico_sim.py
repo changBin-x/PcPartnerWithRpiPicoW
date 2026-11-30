@@ -68,9 +68,9 @@ def load_dll() -> ctypes.CDLL:
         ctypes.c_ubyte * FRAME_BYTES)
     dll.sim_stat_packets.restype = ctypes.c_longlong
     dll.sim_stat_invalid.restype = ctypes.c_longlong
-    dll.sim_ip_json_to_adcode.argtypes = [ctypes.c_char_p, ctypes.c_char_p,
-                                          ctypes.c_uint]
-    dll.sim_ip_json_to_adcode.restype = ctypes.c_int
+    dll.sim_ip_json_to_geo.argtypes = [ctypes.c_char_p, ctypes.c_char_p,
+                                       ctypes.c_uint]
+    dll.sim_ip_json_to_geo.restype = ctypes.c_int
     dll.sim_feed_weather_json.argtypes = [ctypes.c_char_p, ctypes.c_uint]
     dll.sim_feed_weather_json.restype = ctypes.c_int
     dll.sim_mark_weather_stale.restype = None
@@ -118,49 +118,48 @@ def http_json(url: str) -> dict:
 
 
 def start_weather(dll: ctypes.CDLL) -> None:
-    """真实天气链路：高德 IP 定位 → adcode → 实况天气 JSON →
-    固件 weather_service_parse_json（经 DLL）写入状态机。"""
-    key, override = load_weather_key()
-    if not key:
-        log("未配置高德 Key（pico/weather_secrets.py），天气功能跳过")
-        return
-
+    """真实天气链路（免 API Key，与固件一致）：
+    ipwho.is IP 定位 → Open-Meteo 实况天气 → 固件解析器写入状态机。"""
     def safe_msg(exc: Exception) -> str:
-        text = f"{type(exc).__name__}: {exc}"
-        return text.replace(key, "***")
+        return f"{type(exc).__name__}: {exc}"
 
     def work() -> None:
-        adcode = override
+        lat, lon = 39.9042, 116.4074  # 定位失败时回退北京
+        city = "北京"
+        located = False
         last_ok = 0.0
         failures = 0
         backoff = (60, 300, 900, 1800)
         while True:
             delay = 30 * 60.0  # 与固件 kWeatherRefreshMs 一致
             try:
-                if not adcode:
-                    ip = http_json(f"https://restapi.amap.com/v3/ip?key={key}")
-                    raw = __import__("json").dumps(ip).encode("utf-8")
-                    buf = ctypes.create_string_buffer(8)
-                    if dll.sim_ip_json_to_adcode(raw, buf, 8) != 1:
-                        raise RuntimeError("IP 定位无 adcode（高德返回空）")
-                    adcode = buf.value.decode("ascii")
-                    log(f"高德 IP 定位成功：adcode={adcode}")
+                import json as _json
+                if not located:
+                    geo = http_json("https://ipwho.is/")
+                    raw = _json.dumps(geo).encode("utf-8")
+                    buf = ctypes.create_string_buffer(96)
+                    if dll.sim_ip_json_to_geo(raw, buf, len(buf)) != 1:
+                        raise RuntimeError("IP 定位失败（ipwho.is 返回无效）")
+                    parts = buf.value.decode("utf-8").split(",", 2)
+                    lat, lon = float(parts[0]), float(parts[1])
+                    city = parts[2] if len(parts) > 2 and parts[2] else city
+                    located = True
+                    log(f"IP 定位成功：{lat:.4f},{lon:.4f}，城市 {city}")
                 weather = http_json(
-                    "https://restapi.amap.com/v3/weather/weatherInfo"
-                    f"?key={key}&city={adcode}&extensions=base")
-                raw = __import__("json").dumps(weather).encode("utf-8")
+                    "https://api.open-meteo.com/v1/forecast"
+                    f"?latitude={lat:.4f}&longitude={lon:.4f}"
+                    "&current=temperature_2m,weather_code"
+                    "&timezone=Asia%2FShanghai")
+                raw = _json.dumps(weather).encode("utf-8")
                 rc = dll.sim_feed_weather_json(raw, len(raw))
                 if rc != 0:
                     raise RuntimeError(f"固件解析器拒绝天气 JSON（rc={rc}）")
-                lives = weather.get("lives") or [{}]
-                first = lives[0] if isinstance(lives, list) else {}
-                desc = (f"{first.get('city', '?')} "
-                        f"{first.get('weather', '?')} "
-                        f"{first.get('temperature', '?')}度")
+                current = weather.get("current") or {}
+                desc = (f"{city} WMO{current.get('weather_code', '?')} "
+                        f"{current.get('temperature_2m', '?')}度")
                 with _state_lock:
                     _latest["weather"] = desc
-                log(f"实况天气已更新：{desc}"
-                    f"（报告时间 {first.get('reporttime', '?')}）")
+                log(f"实况天气已更新：{desc}")
                 last_ok = time.time()
                 failures = 0
             except Exception as exc:  # 网络/解析失败：指数退避重试

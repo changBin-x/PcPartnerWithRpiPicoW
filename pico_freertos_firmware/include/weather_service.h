@@ -1,6 +1,6 @@
 /**
  * @file weather_service.h
- * @brief 高德实况天气：HTTPS 拉取、JSON 解析与状态刷新。
+ * @brief Open-Meteo 实况天气（免 API Key）：HTTPS 拉取、JSON 解析与状态刷新。
  */
 
 #ifndef PICO_FREERTOS_FIRMWARE_INCLUDE_WEATHER_SERVICE_H_
@@ -12,22 +12,23 @@
 
 #include "system_state.h"
 
-/* 默认城市 adcode：北京市朝阳区（110105）。 */
-#define kWeatherDefaultAdcode "110105"
-
-/* 启动天气任务；未配置高德 Key 时保持每 5 秒签到并维护主机推送超时。 */
+/* 启动天气任务；设备联网后自主按公网 IP 定位并拉取 Open-Meteo 天气。
+ * 不依赖任何 API Key。 */
 bool weather_service_start(void);
 
-/* 解析高德 IP 定位 JSON（纯函数，便于测试）。
+/* 解析 ipwho.is 定位 JSON（纯函数，便于测试）。
  *
- * 成功提取 6 位数字 adcode 时返回 true 并写入 out_adcode；失败返回 false。 */
-bool weather_service_parse_ip_json(const char* json, char* out_adcode,
-                                   size_t adcode_size);
+ * 成功提取合法经纬度时返回 true，写入 out_lat/out_lon；若含 city 字段则
+ * 一并写入 out_city。失败返回 false 且不修改经纬度。 */
+bool weather_service_parse_geo_json(const char* json, double* out_lat,
+                                    double* out_lon, char* out_city,
+                                    size_t city_size);
 
-/* 解析高德实况天气 JSON（纯函数，便于宿主测试）。
+/* 解析 Open-Meteo 实况天气 JSON（纯函数，便于宿主测试）。
  *
- * 成功时把 city / weather / temperature 写入 out，并置 valid=true、
- * is_stale=false；解析失败返回 false 且不修改 out。 */
+ * 读取 current.temperature_2m 与 current.weather_code，把 WMO 码翻译成中文
+ * 词条写入 out.weather；城市名由定位阶段单独写入，此处不修改。
+ * 成功时置 valid=true、is_stale=false；解析失败返回 false 且不修改 out。 */
 bool weather_service_parse_json(const char* json, WeatherData* out);
 
 /* 从完整 HTTP 响应中取出响应体，处理 Content-Length 与 chunked 两种

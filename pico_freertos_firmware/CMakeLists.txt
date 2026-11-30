@@ -140,6 +140,7 @@ embed_asset(font_cn.bin)
 embed_asset(lunar_table.bin)
 embed_asset(amap_root_ca.pem)
 embed_asset(hko_root_ca.pem)
+embed_asset(weather_root_ca.pem)
 
 option(DIAGNOSTIC_TEST_PATTERN "生成诊断测试图案固件（上半彩条下半棋盘）" OFF)
 

@@ -35,4 +35,9 @@ const AssetBlob* asset_store_amap_root_ca(void);
  * 调用 asset_store_init 成功前返回 NULL。 */
 const AssetBlob* asset_store_hko_root_ca(void);
 
+/* 天气服务根证书（PEM，含 ISRG Root X2 与 GTS Root R4 两张根证书）。
+ * 分别用于校验 api.open-meteo.com 与 ipwho.is 的 HTTPS 证书链。
+ * 调用 asset_store_init 成功前返回 NULL。 */
+const AssetBlob* asset_store_weather_root_ca(void);
+
 #endif /* PICO_FREERTOS_FIRMWARE_INCLUDE_ASSET_STORE_H_ */

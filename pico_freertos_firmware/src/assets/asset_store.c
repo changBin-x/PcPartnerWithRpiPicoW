@@ -16,12 +16,15 @@ extern const uint8_t _binary_amap_root_ca_pem_start[];
 extern const uint8_t _binary_amap_root_ca_pem_end[];
 extern const uint8_t _binary_hko_root_ca_pem_start[];
 extern const uint8_t _binary_hko_root_ca_pem_end[];
+extern const uint8_t _binary_weather_root_ca_pem_start[];
+extern const uint8_t _binary_weather_root_ca_pem_end[];
 
 static struct {
   AssetBlob font_cn;
   AssetBlob lunar_table;
   AssetBlob amap_root_ca;
   AssetBlob hko_root_ca;
+  AssetBlob weather_root_ca;
 } g_assets;
 
 bool asset_store_init(void) {
@@ -37,6 +40,9 @@ bool asset_store_init(void) {
   g_assets.hko_root_ca.data = _binary_hko_root_ca_pem_start;
   g_assets.hko_root_ca.size =
       (size_t)(_binary_hko_root_ca_pem_end - _binary_hko_root_ca_pem_start);
+  g_assets.weather_root_ca.data = _binary_weather_root_ca_pem_start;
+  g_assets.weather_root_ca.size = (size_t)(_binary_weather_root_ca_pem_end -
+                                           _binary_weather_root_ca_pem_start);
 
   /* 嵌入的资源比源文件多一个结尾 NUL（见 tools/pad_asset_nul.py），因此
    * 段长度先减一才是真实内容长度。这里顺带校验那个 NUL 确实存在，避免构建
@@ -46,6 +52,7 @@ bool asset_store_init(void) {
       &g_assets.lunar_table,
       &g_assets.amap_root_ca,
       &g_assets.hko_root_ca,
+      &g_assets.weather_root_ca,
   };
   for (size_t i = 0; i < sizeof(blobs) / sizeof(blobs[0]); ++i) {
     if (blobs[i]->size == 0u) {
@@ -75,6 +82,7 @@ static struct {
   AssetBlob lunar_table;
   AssetBlob amap_root_ca;
   AssetBlob hko_root_ca;
+  AssetBlob weather_root_ca;
 } g_assets;
 
 static bool load_file(const char* dir, const char* name, AssetBlob* out) {
@@ -137,7 +145,7 @@ static const char* find_asset_dir(const char* name) {
 }
 
 bool asset_store_init(void) {
-  /* 四个资源可能分布在同一目录，因此只解析一次目录前缀。 */
+  /* 五个资源可能分布在同一目录，因此只解析一次目录前缀。 */
   const char* dir = find_asset_dir("font_cn.bin");
   if (dir == NULL) {
     return false;
@@ -145,7 +153,8 @@ bool asset_store_init(void) {
   return load_file(dir, "font_cn.bin", &g_assets.font_cn) &&
          load_file(dir, "lunar_table.bin", &g_assets.lunar_table) &&
          load_file(dir, "amap_root_ca.pem", &g_assets.amap_root_ca) &&
-         load_file(dir, "hko_root_ca.pem", &g_assets.hko_root_ca);
+         load_file(dir, "hko_root_ca.pem", &g_assets.hko_root_ca) &&
+         load_file(dir, "weather_root_ca.pem", &g_assets.weather_root_ca);
 }
 
 #endif /* PICO_ON_DEVICE */
@@ -164,4 +173,9 @@ const AssetBlob* asset_store_amap_root_ca(void) {
 
 const AssetBlob* asset_store_hko_root_ca(void) {
   return g_assets.hko_root_ca.data == NULL ? NULL : &g_assets.hko_root_ca;
+}
+
+const AssetBlob* asset_store_weather_root_ca(void) {
+  return g_assets.weather_root_ca.data == NULL ? NULL
+                                               : &g_assets.weather_root_ca;
 }

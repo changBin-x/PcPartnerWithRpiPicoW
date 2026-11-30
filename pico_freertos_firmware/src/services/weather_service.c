@@ -1,6 +1,10 @@
 /**
  * @file weather_service.c
- * @brief 高德实况天气：lwIP raw TCP + mbedTLS 自定义 BIO。
+ * @brief Open-Meteo 实况天气（免 API Key）：lwIP raw TCP + mbedTLS 自定义 BIO。
+ *
+ * 天气源两步查询：先向 ipwho.is 按公网 IP 定位拿经纬度与城市名，再向
+ * api.open-meteo.com 查该坐标的当前温度与 WMO 天气码。两者均为 HTTPS，
+ * 共用一张合并根证书（ISRG Root X2 + GTS Root R4），全程校验证书链。
  *
  * 传输层说明：工程的 lwipopts.h 关闭了 socket/netconn，因此这里用 raw TCP
  * 建立一个连接，再由 mbedTLS 的 BIO 回调读写。TCP 回调运行在 tcpip 线程，
@@ -18,8 +22,8 @@
 #include "cJSON.h"
 #include "system_state.h"
 
-/* 高德响应体上限与 pico/weather.py 保持一致，避免异常服务器把
- * 解析器拖进大内存分配。 */
+/* 响应体上限与 companion/weather.py 保持一致，避免异常服务器把
+ * 解析器拖进大内存分配。Open-Meteo 当前天气响应约 400 字节。 */
 #define kWeatherMaxBodyBytes 4096u
 
 /* ------------------------------------------------------------------ */
@@ -211,7 +215,7 @@ const char* weather_service_http_body(char* response, size_t length,
   }
 }
 
-/* 去掉首尾空白后复制；高德返回的 city/weather 可能带空格。 */
+/* 去掉首尾空白后复制；定位服务返回的 city 可能带空格。 */
 static void weather_copy_trimmed(char* destination, size_t capacity,
                                  const char* source) {
   while (*source == ' ' || *source == '\t' || *source == '\r' ||
@@ -255,7 +259,7 @@ static bool weather_text_is_empty(const char* text) {
   return true;
 }
 
-/* 温度字段既可能是字符串（高德当前返回 "16"），也可能是数字。 */
+/* 温度字段既可能是数字（Open-Meteo），也可能是字符串，兼容两者。 */
 static bool weather_temperature(const cJSON* item, double* out) {
   if (item == NULL) {
     return false;
@@ -282,17 +286,59 @@ static bool weather_temperature(const cJSON* item, double* out) {
   return true;
 }
 
-static const char* weather_city_name(const cJSON* live) {
-  const cJSON* city = cJSON_GetObjectItemCaseSensitive(live, "city");
-  if (cJSON_IsString(city) && city->valuestring != NULL &&
-      city->valuestring[0] != '\0' && strcmp(city->valuestring, "[]") != 0) {
-    return city->valuestring;
+/** WMO 天气码 -> 中文词条，与 companion/weather.py 的 WMO_WEATHER_MAP 一致。
+ * 词条均为固件字库可渲染的字符，避免屏幕出现问号。 */
+static const char* weather_wmo_text(int code) {
+  switch (code) {
+    case 0:
+      return "晴";
+    case 1:
+      return "晴间多云";
+    case 2:
+      return "多云";
+    case 3:
+      return "阴";
+    case 45:
+    case 48:
+      return "雾";
+    case 51:
+    case 53:
+    case 55:
+    case 77:
+      return "毛毛雨";
+    case 56:
+    case 57:
+    case 66:
+    case 67:
+      return "冻雨";
+    case 61:
+      return "小雨";
+    case 63:
+      return "中雨";
+    case 65:
+      return "大雨";
+    case 71:
+      return "小雪";
+    case 73:
+      return "中雪";
+    case 75:
+      return "大雪";
+    case 80:
+    case 81:
+      return "阵雨";
+    case 82:
+      return "强阵雨";
+    case 85:
+    case 86:
+      return "阵雪";
+    case 95:
+      return "雷阵雨";
+    case 96:
+    case 99:
+      return "雷阵雨伴有冰雹";
+    default:
+      return "未知";
   }
-  const cJSON* province = cJSON_GetObjectItemCaseSensitive(live, "province");
-  if (cJSON_IsString(province) && province->valuestring != NULL) {
-    return province->valuestring;
-  }
-  return "";
 }
 
 bool weather_service_parse_json(const char* json, WeatherData* out) {
@@ -307,32 +353,23 @@ bool weather_service_parse_json(const char* json, WeatherData* out) {
   }
 
   bool ok = false;
-  WeatherData data;
-  memset(&data, 0, sizeof(data));
-
-  const cJSON* status = cJSON_GetObjectItemCaseSensitive(root, "status");
-  const cJSON* lives = cJSON_GetObjectItemCaseSensitive(root, "lives");
-  const cJSON* live = cJSON_GetArrayItem(lives, 0);
-
-  if (cJSON_IsString(status) && status->valuestring != NULL &&
-      strcmp(status->valuestring, "1") == 0 && cJSON_IsArray(lives) &&
-      live != NULL) {
-    const cJSON* weather = cJSON_GetObjectItemCaseSensitive(live, "weather");
+  const cJSON* current = cJSON_GetObjectItemCaseSensitive(root, "current");
+  if (cJSON_IsObject(current)) {
     double temperature = 0.0;
-    if (cJSON_IsString(weather) && weather->valuestring != NULL &&
-        !weather_text_is_empty(weather->valuestring) &&
-        weather_temperature(
-            cJSON_GetObjectItemCaseSensitive(live, "temperature"),
+    const cJSON* code = cJSON_GetObjectItemCaseSensitive(current, "weather_code");
+    if (weather_temperature(
+            cJSON_GetObjectItemCaseSensitive(current, "temperature_2m"),
             &temperature) &&
-        temperature >= -80.0 && temperature <= 70.0) {
-      weather_copy_trimmed(data.city, sizeof(data.city),
-                           weather_city_name(live));
-      weather_copy_trimmed(data.weather, sizeof(data.weather),
-                           weather->valuestring);
-      data.temperature = (int)temperature;
-      data.is_stale = false;
-      data.valid = true;
-      *out = data;
+        temperature >= -80.0 && temperature <= 70.0 &&
+        cJSON_IsNumber(code)) {
+      int wmo = (int)code->valuedouble;
+      /* 城市名由 IP 定位阶段写入 out.city，这里只填天气字段，整体赋值会
+       * 把调用方预设的城市名清掉。 */
+      weather_copy_trimmed(out->weather, sizeof(out->weather),
+                           weather_wmo_text(wmo));
+      out->temperature = (int)temperature;
+      out->is_stale = false;
+      out->valid = true;
       ok = true;
     }
   }
@@ -341,11 +378,14 @@ bool weather_service_parse_json(const char* json, WeatherData* out) {
   return ok;
 }
 
-bool weather_service_parse_ip_json(const char* json, char* out_adcode,
-                                   size_t adcode_size) {
-  if (json == NULL || out_adcode == NULL || adcode_size < 7) {
+bool weather_service_parse_geo_json(const char* json, double* out_lat,
+                                    double* out_lon, char* out_city,
+                                    size_t city_size) {
+  if (json == NULL || out_lat == NULL || out_lon == NULL || out_city == NULL ||
+      city_size == 0u) {
     return false;
   }
+  out_city[0] = '\0';
 
   cJSON* root = cJSON_ParseWithOpts(json, NULL, 1);
   if (root == NULL) {
@@ -353,27 +393,21 @@ bool weather_service_parse_ip_json(const char* json, char* out_adcode,
   }
 
   bool ok = false;
-  const cJSON* status = cJSON_GetObjectItemCaseSensitive(root, "status");
-  const cJSON* adcode = cJSON_GetObjectItemCaseSensitive(root, "adcode");
+  const cJSON* success = cJSON_GetObjectItemCaseSensitive(root, "success");
+  const cJSON* lat = cJSON_GetObjectItemCaseSensitive(root, "latitude");
+  const cJSON* lon = cJSON_GetObjectItemCaseSensitive(root, "longitude");
 
-  if (cJSON_IsString(status) && status->valuestring != NULL &&
-      strcmp(status->valuestring, "1") == 0 &&
-      cJSON_IsString(adcode) && adcode->valuestring != NULL) {
-    size_t len = strlen(adcode->valuestring);
-    if (len == 6 && strcmp(adcode->valuestring, "[]") != 0) {
-      bool all_digits = true;
-      for (size_t i = 0; i < 6; ++i) {
-        if (adcode->valuestring[i] < '0' || adcode->valuestring[i] > '9') {
-          all_digits = false;
-          break;
-        }
-      }
-      if (all_digits) {
-        memcpy(out_adcode, adcode->valuestring, 6);
-        out_adcode[6] = '\0';
-        ok = true;
-      }
+  if (cJSON_IsBool(success) && cJSON_IsTrue(success) && cJSON_IsNumber(lat) &&
+      cJSON_IsNumber(lon) && lat->valuedouble >= -90.0 &&
+      lat->valuedouble <= 90.0 && lon->valuedouble >= -180.0 &&
+      lon->valuedouble <= 180.0) {
+    *out_lat = lat->valuedouble;
+    *out_lon = lon->valuedouble;
+    const cJSON* city = cJSON_GetObjectItemCaseSensitive(root, "city");
+    if (cJSON_IsString(city) && city->valuestring != NULL) {
+      weather_copy_trimmed(out_city, city_size, city->valuestring);
     }
+    ok = true;
   }
 
   cJSON_Delete(root);
@@ -389,7 +423,6 @@ bool weather_service_parse_ip_json(const char* json, char* out_adcode,
 #include "FreeRTOS.h"
 #include "asset_store.h"
 #include "firmware_checkin.h"
-#include "firmware_secrets.h"
 #include "lwip/dns.h"
 #include "lwip/ip_addr.h"
 #include "lwip/pbuf.h"
@@ -406,7 +439,10 @@ bool weather_service_parse_ip_json(const char* json, char* out_adcode,
 #include "task.h"
 #include "wifi_manager.h"
 
-#define kWeatherHost "restapi.amap.com"
+/* 两步查询共用一个 mbedTLS 上下文，SNI 主机名随请求切换。 */
+#define kGeoHost "ipwho.is"
+#define kForecastHost "api.open-meteo.com"
+static const char* s_request_host = kForecastHost;
 #define kWeatherPort 443
 #define kWeatherRefreshMs (30u * 60u * 1000u)
 #define kWeatherPushTtlMs (90u * 60u * 1000u)
@@ -446,10 +482,6 @@ static bool s_tls_ready = false;
 static bool s_tls_attempted = false;
 static bool s_started = false;
 
-/* 通过 volatile 指针读取 Key，避免 Key 为空时编译器把整条 HTTPS 调用链
- * 当成不可达代码删掉。 */
-static const char* volatile s_weather_key = kFirmwareAmapWebKey;
-
 static char s_request[kWeatherRequestBytes];
 static char s_response[kWeatherResponseBytes];
 /* 互斥量保护 s_last_weather、s_has_last_weather、s_push_active、
@@ -460,7 +492,10 @@ static WeatherData s_last_weather;
 static bool s_has_last_weather = false;
 static bool s_push_active = false;
 static uint32_t s_last_push_tick = 0u;
-static char s_dynamic_adcode[8] = {0};
+/* IP 定位结果：查询坐标与城市名。默认北京，定位成功后由 ipwho.is 覆盖。 */
+static double s_latitude = 39.9042;
+static double s_longitude = 116.4074;
+static char s_dynamic_city[32] = "北京";
 static bool s_ip_loc_done = false;
 static int s_ip_loc_attempts = 0;
 static bool s_last_wifi_ready = false;
@@ -600,7 +635,8 @@ static bool weather_resolve(void) {
   err_t error = ERR_OK;
   LOCK_TCPIP_CORE();
   error =
-      dns_gethostbyname(kWeatherHost, &s_dns_address, weather_dns_found, NULL);
+      dns_gethostbyname(s_request_host, &s_dns_address, weather_dns_found,
+                        NULL);
   UNLOCK_TCPIP_CORE();
 
   if (error == ERR_OK) {
@@ -801,9 +837,9 @@ static bool weather_tls_init(void) {
     return false;
   }
 
-  const AssetBlob* ca = asset_store_amap_root_ca();
+  const AssetBlob* ca = asset_store_weather_root_ca();
   if (ca == NULL || ca->data == NULL || ca->size == 0) {
-    weather_log_error("读取高德根证书", -1);
+    weather_log_error("读取天气根证书", -1);
     return false;
   }
   /* mbedtls_x509_crt_parse() 的返回值语义有两套：负数表示整包失败，正数
@@ -820,7 +856,7 @@ static bool weather_tls_init(void) {
     return false;
   }
   if (error < 0) {
-    weather_log_error("解析高德根证书", error);
+    weather_log_error("解析天气根证书", error);
     return false;
   }
 
@@ -841,7 +877,7 @@ static bool weather_tls_init(void) {
     weather_log_error("初始化 TLS 会话", error);
     return false;
   }
-  error = mbedtls_ssl_set_hostname(&s_ssl, kWeatherHost);
+  error = mbedtls_ssl_set_hostname(&s_ssl, s_request_host);
   if (error != 0) {
     weather_log_error("设置 TLS 主机名", error);
     return false;
@@ -854,26 +890,19 @@ static bool weather_tls_init(void) {
 }
 
 static bool weather_send_request(void) {
-  const char* adcode = kWeatherDefaultAdcode;
-  if (kFirmwareWeatherAdcode[0] != '\0') {
-    adcode = kFirmwareWeatherAdcode;
-  } else if (s_dynamic_adcode[0] != '\0') {
-    adcode = s_dynamic_adcode;
-  }
-
   int length =
       snprintf(s_request, sizeof(s_request),
-               "GET /v3/weather/weatherInfo?key=%s&city=%s&extensions=base"
-               "&output=JSON HTTP/1.1\r\n"
-               "Host: " kWeatherHost
+               "GET /v1/forecast?latitude=%.4f&longitude=%.4f"
+               "&current=temperature_2m,weather_code"
+               "&timezone=Asia%%2FShanghai HTTP/1.1\r\n"
+               "Host: " kForecastHost
                "\r\n"
                "User-Agent: Pico-W-Weather/1.0\r\n"
                "Accept: application/json\r\n"
                "Accept-Encoding: identity\r\n"
                "Connection: close\r\n"
                "\r\n",
-               s_weather_key,
-               adcode);
+               s_latitude, s_longitude);
   if (length <= 0 || (size_t)length >= sizeof(s_request)) {
     weather_log_error("构造请求", -1);
     return false;
@@ -928,15 +957,14 @@ static bool weather_read_response(size_t* out_length) {
 static bool weather_send_ip_request(void) {
   int length =
       snprintf(s_request, sizeof(s_request),
-               "GET /v3/ip?key=%s HTTP/1.1\r\n"
-               "Host: " kWeatherHost
+               "GET / HTTP/1.1\r\n"
+               "Host: " kGeoHost
                "\r\n"
                "User-Agent: Pico-W-Weather/1.0\r\n"
                "Accept: application/json\r\n"
                "Accept-Encoding: identity\r\n"
                "Connection: close\r\n"
-               "\r\n",
-               s_weather_key);
+               "\r\n");
   if (length <= 0 || (size_t)length >= sizeof(s_request)) {
     weather_log_error("构造IP定位请求", -1);
     return false;
@@ -959,6 +987,12 @@ static bool weather_fetch_ip_location(void) {
   int error = mbedtls_ssl_session_reset(&s_ssl);
   if (error != 0) {
     weather_log_error("重置 IP 定位 TLS 会话", error);
+    return false;
+  }
+  s_request_host = kGeoHost;
+  error = mbedtls_ssl_set_hostname(&s_ssl, s_request_host);
+  if (error != 0) {
+    weather_log_error("设置定位 TLS 主机名", error);
     return false;
   }
   mbedtls_ssl_set_bio(&s_ssl, &s_conn, weather_tls_send, NULL,
@@ -996,10 +1030,14 @@ static bool weather_fetch_ip_location(void) {
   }
   body[body_length] = '\0';
 
-  char adcode[8] = {0};
-  if (weather_service_parse_ip_json(body, adcode, sizeof(adcode))) {
-    memcpy(s_dynamic_adcode, adcode, sizeof(s_dynamic_adcode));
-    printf("高德 IP 定位成功：adcode = %s\n", s_dynamic_adcode);
+  char city[32] = {0};
+  if (weather_service_parse_geo_json(body, &s_latitude, &s_longitude, city,
+                                     sizeof(city))) {
+    if (city[0] != '\0') {
+      snprintf(s_dynamic_city, sizeof(s_dynamic_city), "%s", city);
+    }
+    printf("IP 定位成功：%.4f, %.4f，城市 %s\n", s_latitude, s_longitude,
+           s_dynamic_city);
     return true;
   }
   return false;
@@ -1026,6 +1064,12 @@ static int weather_fetch_once(void) {
   int error = mbedtls_ssl_session_reset(&s_ssl);
   if (error != 0) {
     weather_log_error("重置 TLS 会话", error);
+    return -1;
+  }
+  s_request_host = kForecastHost;
+  error = mbedtls_ssl_set_hostname(&s_ssl, s_request_host);
+  if (error != 0) {
+    weather_log_error("设置天气 TLS 主机名", error);
     return -1;
   }
   mbedtls_ssl_set_bio(&s_ssl, &s_conn, weather_tls_send, NULL,
@@ -1083,6 +1127,9 @@ static int weather_fetch_once(void) {
     return -1;
   }
 
+  /* 城市名来自 IP 定位阶段，Open-Meteo 响应本身不含城市字段。 */
+  snprintf(weather.city, sizeof(weather.city), "%s", s_dynamic_city);
+
   bool committed = false;
   weather_lock();
   if (!s_push_active) {
@@ -1096,26 +1143,12 @@ static int weather_fetch_once(void) {
     printf("天气更新：%s %s %d℃。\n", weather.city, weather.weather,
            weather.temperature);
   } else {
-    printf("收到主机推送天气，丢弃本次高德覆盖。\n");
+    printf("收到主机推送天气，丢弃本次 Open-Meteo 覆盖。\n");
   }
 
   mbedtls_ssl_close_notify(&s_ssl);
   weather_tcp_close();
   return 0;
-}
-
-static bool weather_key_is_valid(const char* key) {
-  size_t length = strlen(key);
-  if (length == 0 || length > 128) {
-    return false;
-  }
-  for (size_t i = 0; i < length; ++i) {
-    unsigned char value = (unsigned char)key[i];
-    if (value < 33 || value == 127) {
-      return false;
-    }
-  }
-  return true;
 }
 
 static void weather_commit_push(const WeatherData* data) {
@@ -1167,19 +1200,6 @@ void weather_service_check_push_stale(uint32_t now_ms) {
 
 static void weather_task(void* argument) {
   (void)argument;
-
-  const char* key = s_weather_key;
-  if (key[0] == '\0' || !weather_key_is_valid(key)) {
-    printf(key[0] == '\0'
-               ? "未配置高德 Web 服务 Key，仅保留主机推送天气。\n"
-               : "高德 Web 服务 Key 格式非法，仅保留主机推送天气。\n");
-    for (;;) {
-      FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
-      weather_service_check_push_stale(
-          (uint32_t)pdTICKS_TO_MS(xTaskGetTickCount()));
-      vTaskDelay(pdMS_TO_TICKS(5000));
-    }
-  }
 
   mbedtls_time_source_init();
 
@@ -1234,8 +1254,9 @@ static void weather_task(void* argument) {
       continue;
     }
 
-    /* 若未静态覆盖城市，优先尝试通过当前 Wi-Fi 公网 IP 进行高德自动定位（上限 3 次） */
-    if (kFirmwareWeatherAdcode[0] == '\0' && !s_ip_loc_done && s_ip_loc_attempts < 3) {
+    /* 首次或漫游后按公网 IP 自动定位经纬度与城市（上限 3 次）。
+     * 定位失败时沿用默认北京坐标，天气查询仍可正常工作。 */
+    if (!s_ip_loc_done && s_ip_loc_attempts < 3) {
       FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
       ++s_ip_loc_attempts;
       if (weather_fetch_ip_location()) {

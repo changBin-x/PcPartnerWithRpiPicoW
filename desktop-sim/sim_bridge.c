@@ -89,12 +89,20 @@ SIM_EXPORT int sim_init(void) {
 }
 
 /**
- * 高德 IP 定位 JSON → 6 位 adcode（复用固件 weather_service_parse_ip_json）。
- * 成功返回 1。
+ * ipwho.is 定位 JSON → 经纬度与城市名（复用固件 weather_service_parse_geo_json）。
+ * out 缓冲区按 "lat,lon, city" 格式写入；成功返回 1。
  */
-SIM_EXPORT int sim_ip_json_to_adcode(const char* json, char* out,
-                                     unsigned int size) {
-  return weather_service_parse_ip_json(json, out, (size_t)size) ? 1 : 0;
+SIM_EXPORT int sim_ip_json_to_geo(const char* json, char* out,
+                                  unsigned int size) {
+  double lat = 0.0;
+  double lon = 0.0;
+  char city[32] = {0};
+  if (size == 0u ||
+      !weather_service_parse_geo_json(json, &lat, &lon, city, sizeof(city))) {
+    return 0;
+  }
+  snprintf(out, (size_t)size, "%.4f,%.4f,%s", lat, lon, city);
+  return 1;
 }
 
 /**
@@ -107,6 +115,11 @@ SIM_EXPORT int sim_feed_weather_json(const char* json, unsigned int length) {
   WeatherData weather;
   if (!weather_service_parse_json(json, &weather)) {
     return -1;
+  }
+  /* 固件里城市名由定位阶段单独写入；仿真桥接没有那条链路，给个占位
+   * 避免屏幕城市行为空。仿真天气文本由 Python 侧单独展示。 */
+  if (weather.city[0] == '\0') {
+    snprintf(weather.city, sizeof(weather.city), "%s", "中国");
   }
   system_state_update_weather(&weather);
   return 0;
