@@ -257,7 +257,9 @@ def detect_gpu_label(
                 capture_output=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=0.7,
+                # 与 collectors 保持一致：Optimus 独显从运行时挂起唤醒常需
+                # 1~2 秒，0.7 秒会让标签退化成默认的 "GPU"。
+                timeout=3.0,
                 check=True,
                 **_create_no_window_kwargs(),
             )

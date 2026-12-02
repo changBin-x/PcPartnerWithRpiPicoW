@@ -13,6 +13,15 @@ import psutil
 
 GPU_FAILURE_THRESHOLD = 3
 GPU_RETRY_COOLDOWN_SECONDS = 10.0
+# nvidia-smi 在 Optimus 笔记本上要先唤醒运行时挂起的独显，实测首次查询常需
+# 1~2 秒；原来 0.7 秒的超时会把“慢”误判成“没有 GPU”，三次失败后直接停查，
+# 屏幕永远显示 --。2.5 秒既覆盖唤醒，又小于 Pico 判定主机离线的 3 秒。
+GPU_QUERY_TIMEOUT_SECONDS = 2.5
+# GPU 利用率变化本来就慢，没必要跟着 1Hz 采样逐包查；每 3 秒查一次，其余
+# 采样复用缓存值，避免一次慢查询把整条 UDP 节奏拖出 3 秒空窗。
+GPU_REFRESH_INTERVAL_SECONDS = 3.0
+# 单次查询失败时继续沿用最近一次成功值的时长，防止偶发抖动让屏幕闪回 --。
+GPU_VALUE_TTL_SECONDS = 20.0
 
 DROP_REASON_BASELINE = "首次采样基线"
 DROP_REASON_COUNTER_RESET = "网络计数器重置或采样间隔无效"
@@ -105,6 +114,10 @@ class MetricsCollector:
         self._gpu_failures = 0
         self._gpu_retry_after = 0.0
         self._gpu_unavailable = False
+        self._gpu_last_query = float("-inf")
+        self._gpu_last_value: float | None = None
+        self._gpu_last_success = float("-inf")
+        self._gpu_status = "尚未查询"
 
     @property
     def last_drop_reason(self) -> str | None:
@@ -116,11 +129,20 @@ class MetricsCollector:
         """Return whether GPU queries are throttled after repeated failures."""
         return self._gpu_unavailable
 
+    @property
+    def gpu_status(self) -> str:
+        """Return a one-line description of the most recent GPU query outcome.
+
+        供启动日志直接打印：用户不必猜测屏幕上的 ``--`` 是驱动缺失、超时，
+        还是显卡正处于运行时挂起。"""
+        return self._gpu_status
+
     def sample(self) -> dict[str, float | None] | None:
         """Collect CPU, GPU, RAM and Ethernet rates for the selected adapter."""
+        now = self._monotonic()
         cpu_reading = psutil.cpu_percent(interval=None)
         ram = validate_percent(psutil.virtual_memory().percent)
-        gpu = self._gpu_percent()
+        gpu = self._gpu_cached(now)
 
         counters = psutil.net_io_counters(pernic=True)
         interface_counters = counters.get(self._ethernet_interface)
@@ -128,7 +150,6 @@ class MetricsCollector:
             self._last_drop_reason = DROP_REASON_INTERFACE_MISSING
             raise InterfaceNotFoundError(f"未找到有线网卡: {self._ethernet_interface}")
 
-        now = self._monotonic()
         previous = self._previous
         self._previous = (
             now,
@@ -154,6 +175,28 @@ class MetricsCollector:
         self._last_drop_reason = None
         return {"cpu": cpu, "gpu": gpu, "ram": ram, "rx": rx, "tx": tx}
 
+    def _gpu_cached(self, now: float) -> float | None:
+        """Return GPU usage, querying at most once per refresh interval.
+
+        采样循环是 1Hz，而 ``nvidia-smi`` 唤醒挂起显卡可能要 1~2 秒。若每个
+        采样都同步查询，一次慢查询就会让 UDP 广播中断超过 Pico 判定主机离线
+        的 3 秒阈值，屏幕切回时钟页。这里把查询频率压到每 3 秒一次，其余
+        采样复用最近一次成功值。
+        """
+        if now - self._gpu_last_query >= GPU_REFRESH_INTERVAL_SECONDS:
+            self._gpu_last_query = now
+            value = self._gpu_percent()
+            if value is not None:
+                self._gpu_last_value = value
+                self._gpu_last_success = now
+                return value
+            # 本次失败：若上一次成功值还新鲜，继续沿用它。
+        if self._gpu_last_value is None:
+            return None
+        if now - self._gpu_last_success > GPU_VALUE_TTL_SECONDS:
+            return None
+        return self._gpu_last_value
+
     def _gpu_percent(self) -> float | None:
         """Query only GPU 0 through nvidia-smi, throttling after repeated failures."""
         now = self._monotonic()
@@ -175,23 +218,54 @@ class MetricsCollector:
                 capture_output=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=0.7,
+                timeout=GPU_QUERY_TIMEOUT_SECONDS,
                 check=True,
                 **_create_no_window_kwargs(),
             )
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return self._record_gpu_failure(now)
+        except subprocess.TimeoutExpired:
+            return self._record_gpu_failure(
+                now,
+                f"nvidia-smi {GPU_QUERY_TIMEOUT_SECONDS:g} 秒未返回"
+                "（独显可能处于运行时挂起）",
+            )
+        except FileNotFoundError:
+            return self._record_gpu_failure(now, "未找到 nvidia-smi 可执行文件")
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or "").strip().splitlines()
+            hint = detail[0] if detail else f"退出码 {exc.returncode}"
+            return self._record_gpu_failure(now, f"nvidia-smi 执行失败：{hint}")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return self._record_gpu_failure(
+                now, f"nvidia-smi 无法执行：{exc.__class__.__name__}"
+            )
         lines = result.stdout.splitlines()
-        value = validate_percent(lines[0].strip()) if lines else None
+        raw = lines[0].strip() if lines else ""
+        value = validate_percent(raw)
         if value is None:
-            return self._record_gpu_failure(now)
+            # 实测（i5-5200U + NVIDIA 470 Optimus）nvidia-smi 会在 10ms 内返回
+            # “[N/A]”：独显处于运行时挂起（runtime D3），NVML 拿不到利用率。
+            # 这不是故障，而是“显卡此刻没被使用”，按 0% 上报比显示 -- 更准确；
+            # 一旦有程序唤醒独显，查询会自动回到真实数值。
+            if raw.strip("[]").upper() in ("N/A", "NOT SUPPORTED", "UNKNOWN"):
+                self._gpu_failures = 0
+                self._gpu_unavailable = False
+                self._gpu_status = (
+                    "独显处于运行时挂起（N/A），按 0% 上报；"
+                    "被程序唤醒后恢复真实利用率"
+                )
+                return 0.0
+            return self._record_gpu_failure(
+                now, f"驱动未提供 GPU 利用率（返回 {raw or '空输出'}）"
+            )
         self._gpu_failures = 0
         self._gpu_unavailable = False
+        self._gpu_status = f"nvidia-smi {value:g}%"
         return value
 
-    def _record_gpu_failure(self, now: float) -> None:
+    def _record_gpu_failure(self, now: float, reason: str) -> None:
         """Count a GPU query failure and start a cooldown after too many."""
         self._gpu_failures += 1
+        self._gpu_status = reason
         if self._gpu_failures >= GPU_FAILURE_THRESHOLD:
             self._gpu_retry_after = now + GPU_RETRY_COOLDOWN_SECONDS
             self._gpu_unavailable = True

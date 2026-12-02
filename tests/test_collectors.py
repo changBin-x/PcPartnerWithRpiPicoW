@@ -70,7 +70,7 @@ class CollectorTests(unittest.TestCase):
             "capture_output": True,
             "encoding": "utf-8",
             "errors": "replace",
-            "timeout": 0.7,
+            "timeout": 2.5,
             "check": True,
         }
         if sys.platform.startswith("win"):
@@ -253,7 +253,8 @@ class CollectorTests(unittest.TestCase):
 
         self.assertEqual(sample["rx"], 1.0)
         self.assertEqual(sample["tx"], 2.0)
-        self.assertIsNone(sample["gpu"])
+        # 独显运行时挂起时 nvidia-smi 返回 [N/A]：按 0% 上报，不再显示 --。
+        self.assertEqual(sample["gpu"], 0.0)
         self.assertIsNone(collector.last_drop_reason)
 
     @patch("pc_metrics.collectors.subprocess.run")

@@ -476,6 +476,7 @@ def run(
     failures = 0
     drops = 0
     gpu_warning_printed = False
+    gpu_reported = False
     drop_warning_printed = False
     reporter = _FailureReporter()
 
@@ -550,6 +551,12 @@ def run(
 
             failures = 0
             reporter.reset()
+            if not gpu_reported:
+                # 只打印一次：把“为什么屏幕上是 --”变成一条可读结论。
+                status = getattr(collector, "gpu_status", "")
+                if status:
+                    print(f"GPU 采集：{status}")
+                gpu_reported = True
             if collector.gpu_unavailable:
                 if not gpu_warning_printed:
                     print("GPU 指标不可用，已降低 nvidia-smi 查询频率。")
