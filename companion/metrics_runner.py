@@ -797,8 +797,8 @@ class MetricsRunner:
         finally:
             self._close_socket(udp_socket)
 
-    def _build_packet(self, sample: dict[str, float | None]) -> bytes:
-        """把一次采样编码为 v2 协议数据报。
+    def _build_packet(self, sample: dict[str, float | int | None]) -> bytes:
+        """把一次采样编码为 v3 协议数据报。
 
         序号在锁内读取并递增，保证 ``status()["seq"]`` 与数据包序号一致；
         锁只在自增时持有，绝不覆盖 ``collector.sample()``、JSON 编码或
@@ -825,6 +825,8 @@ class MetricsRunner:
             ram=sample["ram"],
             rx=sample["rx"],
             tx=sample["tx"],
+            gpu_mem_used=sample["gpu_mem_used"],
+            gpu_mem_total=sample["gpu_mem_total"],
             cpu_label=labels["cpu_label"],
             gpu_label=labels["gpu_label"],
             ram_label=labels["ram_label"],

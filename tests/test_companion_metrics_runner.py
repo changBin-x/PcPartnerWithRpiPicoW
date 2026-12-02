@@ -95,7 +95,15 @@ class FakeCollector:
 
     def __init__(self, sample=None) -> None:
         self._sample = (
-            {"cpu": 22.0, "gpu": None, "ram": 60.0, "rx": 0.1, "tx": 0.2}
+            {
+                "cpu": 22.0,
+                "gpu": None,
+                "gpu_mem_used": 963,
+                "gpu_mem_total": 2004,
+                "ram": 60.0,
+                "rx": 0.1,
+                "tx": 0.2,
+            }
             if sample is None
             else sample
         )

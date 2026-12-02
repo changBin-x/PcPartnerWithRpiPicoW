@@ -10,9 +10,11 @@ from pc_metrics.collectors import (
     DROP_REASON_COUNTER_RESET,
     DROP_REASON_INTERFACE_MISSING,
     DROP_REASON_OUT_OF_RANGE,
+    GpuReading,
     InterfaceNotFoundError,
     MetricsCollector,
     bytes_delta_to_mb_s,
+    parse_gpu_line,
     validate_percent,
 )
 
@@ -41,6 +43,34 @@ class CollectorTests(unittest.TestCase):
         self.assertIsNone(validate_percent(True))
         self.assertEqual(validate_percent("45.26"), 45.3)
 
+    def test_parse_gpu_line_reads_utilization_and_memory(self):
+        self.assertEqual(
+            parse_gpu_line("73, 963, 2004"), GpuReading(73.0, 963, 2004)
+        )
+        # 运行时挂起：利用率 [N/A]，显存仍然可读，屏幕据此改显存比例。
+        self.assertEqual(
+            parse_gpu_line("[N/A], 963, 2004"), GpuReading(None, 963, 2004)
+        )
+        # 列数不对，或利用率既非百分比也非 N/A，整行不可用。
+        self.assertIsNone(parse_gpu_line("73"))
+        self.assertIsNone(parse_gpu_line("hot, 963, 2004"))
+        # 显存自相矛盾或不可读时整组作废，但保留可用的利用率。
+        self.assertEqual(
+            parse_gpu_line("73, 4096, 2004"), GpuReading(73.0, None, None)
+        )
+        self.assertEqual(
+            parse_gpu_line("73, [N/A], [N/A]"), GpuReading(73.0, None, None)
+        )
+
+    @patch("pc_metrics.collectors.subprocess.run")
+    def test_gpu_na_reports_memory_fallback_status(self, run):
+        run.return_value = SimpleNamespace(stdout="[N/A], 963, 2004\n")
+        collector = MetricsCollector("Ethernet", monotonic=FakeClock(0.0))
+
+        self.assertEqual(collector._gpu_read(), GpuReading(None, 963, 2004))
+        self.assertIn("显存", collector.gpu_status)
+        self.assertFalse(collector.gpu_unavailable)
+
     @patch("pc_metrics.collectors.subprocess.run")
     @patch("pc_metrics.collectors.psutil.net_io_counters")
     @patch("pc_metrics.collectors.psutil.virtual_memory")
@@ -56,7 +86,7 @@ class CollectorTests(unittest.TestCase):
             {"Ethernet": SimpleNamespace(bytes_recv=2_000_000, bytes_sent=500_000)},
             {"Ethernet": SimpleNamespace(bytes_recv=3_500_000, bytes_sent=800_000)},
         ]
-        run.return_value = SimpleNamespace(stdout="73\n")
+        run.return_value = SimpleNamespace(stdout="73, 963, 2004\n")
 
         self.assertIsNone(collector.sample())
         clock.value = 11.5
@@ -64,7 +94,15 @@ class CollectorTests(unittest.TestCase):
 
         self.assertEqual(
             sample,
-            {"cpu": 43.3, "gpu": 73.0, "ram": 61.2, "rx": 1.0, "tx": 0.2},
+            {
+                "cpu": 43.3,
+                "gpu": 73.0,
+                "gpu_mem_used": 963,
+                "gpu_mem_total": 2004,
+                "ram": 61.2,
+                "rx": 1.0,
+                "tx": 0.2,
+            },
         )
         expected_kwargs = {
             "capture_output": True,
@@ -82,7 +120,7 @@ class CollectorTests(unittest.TestCase):
                 "nvidia-smi",
                 "-i",
                 "0",
-                "--query-gpu=utilization.gpu",
+                "--query-gpu=utilization.gpu,memory.used,memory.total",
                 "--format=csv,noheader,nounits",
             ],
             **expected_kwargs,
@@ -92,10 +130,10 @@ class CollectorTests(unittest.TestCase):
     @patch("pc_metrics.collectors.subprocess.run")
     @patch("pc_metrics.collectors.sys.platform", "win32")
     def test_windows_gpu_query_uses_create_no_window(self, run):
-        run.return_value = SimpleNamespace(stdout="55\n")
+        run.return_value = SimpleNamespace(stdout="55, 100, 2004\n")
         collector = MetricsCollector("Ethernet", monotonic=FakeClock(0.0))
 
-        self.assertEqual(collector._gpu_percent(), 55.0)
+        self.assertEqual(collector._gpu_read(), GpuReading(55.0, 100, 2004))
         _args, kwargs = run.call_args
         self.assertEqual(
             kwargs.get("creationflags"),
@@ -117,7 +155,7 @@ class CollectorTests(unittest.TestCase):
             {"Ethernet": SimpleNamespace(bytes_recv=0, bytes_sent=0)},
             {"Ethernet": SimpleNamespace(bytes_recv=1_000_000, bytes_sent=0)},
         ]
-        run.return_value = SimpleNamespace(stdout="50\n")
+        run.return_value = SimpleNamespace(stdout="50, 0, 2004\n")
 
         self.assertIsNone(collector.sample())
         self.assertEqual(collector.last_drop_reason, DROP_REASON_BASELINE)
@@ -156,7 +194,7 @@ class CollectorTests(unittest.TestCase):
         run.side_effect = ValueError("embedded null byte")
         collector = MetricsCollector("Ethernet", monotonic=FakeClock(0.0))
 
-        self.assertIsNone(collector._gpu_percent())
+        self.assertIsNone(collector._gpu_read())
         self.assertFalse(collector.gpu_unavailable)
 
     @patch("pc_metrics.collectors.subprocess.run")
@@ -166,18 +204,18 @@ class CollectorTests(unittest.TestCase):
         run.side_effect = OSError("nvidia-smi missing")
 
         for _ in range(3):
-            self.assertIsNone(collector._gpu_percent())
+            self.assertIsNone(collector._gpu_read())
             clock.value += 1.0
 
         self.assertTrue(collector.gpu_unavailable)
         self.assertEqual(run.call_count, 3)
 
         clock.value = 5.0
-        self.assertIsNone(collector._gpu_percent())
+        self.assertIsNone(collector._gpu_read())
         self.assertEqual(run.call_count, 3)
 
         clock.value = 12.0
-        self.assertIsNone(collector._gpu_percent())
+        self.assertIsNone(collector._gpu_read())
         self.assertEqual(run.call_count, 4)
 
     @patch("pc_metrics.collectors.subprocess.run")
@@ -187,7 +225,7 @@ class CollectorTests(unittest.TestCase):
         run.side_effect = OSError("nvidia-smi missing")
 
         for _ in range(3):
-            self.assertIsNone(collector._gpu_percent())
+            self.assertIsNone(collector._gpu_read())
             clock.value += 1.0
         self.assertTrue(collector.gpu_unavailable)
         self.assertEqual(run.call_count, 3)
@@ -195,15 +233,15 @@ class CollectorTests(unittest.TestCase):
         # Cooldown elapsed at 12 s: one probe is allowed, and failing it puts
         # the collector straight back into the next cooldown window.
         clock.value = 12.0
-        self.assertIsNone(collector._gpu_percent())
+        self.assertIsNone(collector._gpu_read())
         self.assertEqual(run.call_count, 4)
 
         clock.value = 15.0
-        self.assertIsNone(collector._gpu_percent())
+        self.assertIsNone(collector._gpu_read())
         self.assertEqual(run.call_count, 4)
 
         clock.value = 22.0
-        self.assertIsNone(collector._gpu_percent())
+        self.assertIsNone(collector._gpu_read())
         self.assertEqual(run.call_count, 5)
 
     @patch("pc_metrics.collectors.subprocess.run")
@@ -214,16 +252,16 @@ class CollectorTests(unittest.TestCase):
             OSError("failure 1"),
             OSError("failure 2"),
             OSError("failure 3"),
-            SimpleNamespace(stdout="42\n"),
+            SimpleNamespace(stdout="42, 100, 2004\n"),
         ]
 
         for _ in range(3):
-            collector._gpu_percent()
+            collector._gpu_read()
             clock.value += 1.0
         self.assertTrue(collector.gpu_unavailable)
 
         clock.value = 100.0
-        self.assertEqual(collector._gpu_percent(), 42.0)
+        self.assertEqual(collector._gpu_read(), GpuReading(42.0, 100, 2004))
         self.assertFalse(collector.gpu_unavailable)
 
     @patch("pc_metrics.collectors.subprocess.run")
@@ -242,7 +280,7 @@ class CollectorTests(unittest.TestCase):
             {"Ethernet": SimpleNamespace(bytes_recv=10, bytes_sent=1_000)},
             {"Ethernet": SimpleNamespace(bytes_recv=1_000_010, bytes_sent=2_001_000)},
         ]
-        run.return_value = SimpleNamespace(stdout="N/A\n")
+        run.return_value = SimpleNamespace(stdout="[N/A], 963, 2004\n")
 
         self.assertIsNone(collector.sample())
         clock.value = 2.0
@@ -253,8 +291,10 @@ class CollectorTests(unittest.TestCase):
 
         self.assertEqual(sample["rx"], 1.0)
         self.assertEqual(sample["tx"], 2.0)
-        # 独显运行时挂起时 nvidia-smi 返回 [N/A]：按 0% 上报，不再显示 --。
-        self.assertEqual(sample["gpu"], 0.0)
+        # 独显运行时挂起时 nvidia-smi 返回 [N/A]：利用率留空，屏幕改用显存比例。
+        self.assertIsNone(sample["gpu"])
+        self.assertEqual(sample["gpu_mem_used"], 963)
+        self.assertEqual(sample["gpu_mem_total"], 2004)
         self.assertIsNone(collector.last_drop_reason)
 
     @patch("pc_metrics.collectors.subprocess.run")
@@ -272,7 +312,7 @@ class CollectorTests(unittest.TestCase):
             {"Ethernet": SimpleNamespace(bytes_recv=1_000, bytes_sent=2_000)},
             {"Ethernet": SimpleNamespace(bytes_recv=2_000_000, bytes_sent=2_000)},
         ]
-        run.return_value = SimpleNamespace(stdout="10\n")
+        run.return_value = SimpleNamespace(stdout="10, 0, 2004\n")
 
         self.assertIsNone(collector.sample())
         clock.value = 2.0
@@ -290,7 +330,7 @@ class CollectorTests(unittest.TestCase):
         cpu_percent.return_value = 10
         virtual_memory.return_value = SimpleNamespace(percent=20)
         net_io_counters.return_value = {}
-        run.return_value = SimpleNamespace(stdout="10\n")
+        run.return_value = SimpleNamespace(stdout="10, 0, 2004\n")
 
         with self.assertRaisesRegex(InterfaceNotFoundError, "未找到有线网卡"):
             collector.sample()

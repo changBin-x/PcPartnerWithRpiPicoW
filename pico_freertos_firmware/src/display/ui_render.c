@@ -248,6 +248,33 @@ static const char* metric_label(const char* value, const char* fallback) {
   return (value != NULL && value[0] != '\0') ? value : fallback;
 }
 
+/** @brief 显存占用百分比（0..100）；总量为 0 时按 0 处理。 */
+static int vram_percent(uint32_t used_mb, uint32_t total_mb) {
+  if (total_mb == 0U) {
+    return 0;
+  }
+  const uint32_t pct = (used_mb * 100U + total_mb / 2U) / total_mb;
+  return (pct > 100U) ? 100 : (int)pct;
+}
+
+/** @brief 显存用量短格式：10 GB 以下用 MiB，否则用一位小数的 GB。
+ *
+ * 屏幕状态行只有 53 px 可用（x=37..90，8 px 档 ASCII 步进 5 px），
+ * 大显存必须换成 GB 才不会被截断成误导性的数字。
+ */
+static void format_vram(uint32_t used_mb, uint32_t total_mb, char* out,
+                        size_t size) {
+  if (total_mb >= 10240U) {
+    const uint32_t used_tenths = (used_mb * 10U + 512U) / 1024U;
+    const uint32_t total_tenths = (total_mb * 10U + 512U) / 1024U;
+    snprintf(out, size, "%u.%u/%u.%uG", (unsigned)(used_tenths / 10U),
+             (unsigned)(used_tenths % 10U), (unsigned)(total_tenths / 10U),
+             (unsigned)(total_tenths % 10U));
+    return;
+  }
+  snprintf(out, size, "%u/%uM", (unsigned)used_mb, (unsigned)total_mb);
+}
+
 /** @brief 12 段分段进度条；未激活段使用 surface_hi。 */
 static void segment_bar(const UiSurface* surface, int x, int y, int w, int h,
                         int percent, uint16_t on, uint16_t off) {
@@ -380,25 +407,39 @@ static void nova01_page_a(const UiSurface* surface, const SystemSnapshot* snap,
   text_right(surface, 121, 94, 8, p->dim, p->surface,
              metric_label(snap->metrics.ram_label, "RAM"));
 
-  /* GPU 卡片；无独显或休眠时显示 --。 */
+  /* GPU 卡片；利用率不可用（独显运行时挂起）时改显存占用比例，两者都
+   * 拿不到才显示 --。 */
   gfx_round_card(surface, 3, 114, 122, 44, 6, p->surface, p->line);
-  const bool gpu_valid = online && snap->metrics.gpu_valid;
-  const int gpu_pct = gpu_valid ? (int)(snap->metrics.gpu + 0.5f) : 0;
-  gfx_arc_gauge(surface, 20, 136, 14, 3, gpu_pct, gpu_valid ? p->warn : p->dim,
-                p->line);
-  if (gpu_valid) {
+  const bool gpu_live = online && snap->metrics.gpu_valid;
+  const bool gpu_vram = online && !gpu_live && snap->metrics.gpu_mem_valid;
+  const bool gpu_shown = gpu_live || gpu_vram;
+  const int gpu_pct =
+      gpu_live ? (int)(snap->metrics.gpu + 0.5f)
+               : (gpu_vram ? vram_percent(snap->metrics.gpu_mem_used_mb,
+                                          snap->metrics.gpu_mem_total_mb)
+                           : 0);
+  const uint16_t gpu_color = gpu_shown ? p->warn : p->dim;
+  gfx_arc_gauge(surface, 20, 136, 14, 3, gpu_pct, gpu_color, p->line);
+  if (gpu_live) {
     format_percent(snap->metrics.gpu, true, value, sizeof value);
     snprintf(text, sizeof text, "%s%%", value);
+  } else if (gpu_vram) {
+    snprintf(text, sizeof text, "%d%%", gpu_pct);
   } else {
     snprintf(text, sizeof text, "--");
   }
   text_center_at(surface, 20, 132, 8, p->fg, p->surface, text);
-  text_fit(surface, 37, 117, 8, 121, gpu_valid ? p->muted : p->dim, p->surface,
-           "GPU");
-  segment_bar(surface, 37, 128, 85, 8, gpu_pct,
-              gpu_valid ? p->warn : p->surface_hi, p->surface_hi);
-  text_fit(surface, 37, 141, 8, 90, gpu_valid ? p->muted : p->dim, p->surface,
-           gpu_valid ? "在线" : "待机");
+  text_fit(surface, 37, 117, 8, 121, gpu_shown ? p->muted : p->dim, p->surface,
+           gpu_vram ? "GPU VRAM" : "GPU");
+  segment_bar(surface, 37, 128, 85, 8, gpu_pct, gpu_color, p->surface_hi);
+  if (gpu_vram) {
+    format_vram(snap->metrics.gpu_mem_used_mb, snap->metrics.gpu_mem_total_mb,
+                text, sizeof text);
+  } else {
+    snprintf(text, sizeof text, "%s", gpu_live ? "在线" : "待机");
+  }
+  text_fit(surface, 37, 141, 8, 90, gpu_shown ? p->muted : p->dim, p->surface,
+           text);
   text_right(surface, 121, 141, 8, p->dim, p->surface,
              metric_label(snap->metrics.gpu_label, "GPU"));
 }

@@ -244,6 +244,8 @@ def start_sender(pause_event: threading.Event) -> threading.Thread:
                     ram=sample["ram"],
                     rx=sample["rx"],
                     tx=sample["tx"],
+                    gpu_mem_used=sample["gpu_mem_used"],
+                    gpu_mem_total=sample["gpu_mem_total"],
                     cpu_label=identity["cpu_label"],
                     gpu_label=identity["gpu_label"],
                     ram_label=identity["ram_label"],
@@ -272,7 +274,8 @@ def selftest(dll: ctypes.CDLL) -> int:
     from pc_metrics.protocol import encode_packet
     packet = encode_packet(
         seq=7, sampled_at=int(time.time()), cpu=37.0, gpu=None, ram=61.0,
-        rx=1.2, tx=0.4, cpu_label="Sim", gpu_label="GPU", ram_label="16G",
+        rx=1.2, tx=0.4, gpu_mem_used=963, gpu_mem_total=2004,
+        cpu_label="Sim", gpu_label="GPU", ram_label="16G",
     )
     rc = dll.sim_feed_packet(packet, len(packet))
     log(f"selftest feed rc={rc}")

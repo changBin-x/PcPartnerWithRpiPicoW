@@ -29,6 +29,8 @@ def _payload(**overrides):
         "ram": 0,
         "rx": 0,
         "tx": 0,
+        "gpu_mem_used": None,
+        "gpu_mem_total": None,
         **LABELS,
     }
     base.update(overrides)
@@ -37,13 +39,13 @@ def _payload(**overrides):
 
 class ProtocolTests(unittest.TestCase):
     def test_round_trip(self):
-        packet = _encode(17, 1_700_000_000, 12.5, 43, 80, 1.25, 2)
+        packet = _encode(17, 1_700_000_000, 12.5, 43, 80, 1.25, 2, 963, 2004)
         self.assertIsInstance(packet, bytes)
         self.assertLessEqual(len(packet), MAX_PACKET_BYTES)
         self.assertEqual(
             decode_packet(packet),
             {
-                "v": 2,
+                "v": 3,
                 "seq": 17,
                 "ts": 1_700_000_000,
                 "cpu": 12.5,
@@ -51,6 +53,8 @@ class ProtocolTests(unittest.TestCase):
                 "ram": 80.0,
                 "rx": 1.25,
                 "tx": 2.0,
+                "gpu_mem_used": 963,
+                "gpu_mem_total": 2004,
                 **LABELS,
             },
         )
@@ -58,6 +62,29 @@ class ProtocolTests(unittest.TestCase):
     def test_gpu_may_be_null(self):
         packet = _encode(0, 1, 0, None, 100, 0, 0)
         self.assertIsNone(decode_packet(packet)["gpu"])
+
+    def test_gpu_memory_fallback_round_trip(self):
+        # 独显运行时挂起：利用率为 null，显存两项可读。
+        packet = _encode(0, 1, 0, None, 100, 0, 0, 963, 2004)
+        decoded = decode_packet(packet)
+        self.assertIsNone(decoded["gpu"])
+        self.assertEqual(decoded["gpu_mem_used"], 963)
+        self.assertEqual(decoded["gpu_mem_total"], 2004)
+
+    def test_gpu_memory_must_be_paired_and_consistent(self):
+        for args in ((963, None), (None, 2004), (4096, 2004), (-1, 2004)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                _encode(0, 1, 0, None, 0, 0, 0, *args)
+        for overrides in (
+            {"gpu_mem_used": 963},
+            {"gpu_mem_total": 2004},
+            {"gpu_mem_used": 4096, "gpu_mem_total": 2004},
+            {"gpu_mem_used": True, "gpu_mem_total": 2004},
+            {"gpu_mem_used": 1.5, "gpu_mem_total": 2004},
+        ):
+            payload = _payload(**overrides)
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                decode_packet(json.dumps(payload).encode())
 
     def test_identity_labels_round_trip(self):
         packet = _encode(
@@ -151,8 +178,9 @@ class ProtocolTests(unittest.TestCase):
 
     def test_rejects_duplicate_json_keys(self):
         packet = (
-            b'{"v":2,"seq":0,"ts":1,"cpu":0,"gpu":null,'
-            b'"ram":0,"rx":0,"tx":0,"cpu_label":"CPU","gpu_label":"GPU",'
+            b'{"v":3,"seq":0,"ts":1,"cpu":0,"gpu":null,'
+            b'"ram":0,"rx":0,"tx":0,"gpu_mem_used":null,'
+            b'"gpu_mem_total":null,"cpu_label":"CPU","gpu_label":"GPU",'
             b'"ram_label":"16G","seq":0}'
         )
         with self.assertRaisesRegex(ValueError, "重复字段.*seq"):
@@ -160,8 +188,9 @@ class ProtocolTests(unittest.TestCase):
 
     def test_rejects_invalid_utf8(self):
         packet = (
-            b'{"v":2,"seq":0,"ts":1,"cpu":0,"gpu":null,'
-            b'"ram":0,"rx":0,"tx":0,"cpu_label":"CPU","gpu_label":"GPU",'
+            b'{"v":3,"seq":0,"ts":1,"cpu":0,"gpu":null,'
+            b'"ram":0,"rx":0,"tx":0,"gpu_mem_used":null,'
+            b'"gpu_mem_total":null,"cpu_label":"CPU","gpu_label":"GPU",'
             b'"ram_label":"16G"}\xff'
         )
         with self.assertRaises(ValueError):
@@ -174,8 +203,9 @@ class ProtocolTests(unittest.TestCase):
 
     def test_rejects_exponent_overflow(self):
         packet = (
-            b'{"v":2,"seq":0,"ts":1,"cpu":0,"gpu":null,'
-            b'"ram":0,"rx":1e999,"tx":0,"cpu_label":"CPU",'
+            b'{"v":3,"seq":0,"ts":1,"cpu":0,"gpu":null,'
+            b'"ram":0,"rx":1e999,"tx":0,"gpu_mem_used":null,'
+            b'"gpu_mem_total":null,"cpu_label":"CPU",'
             b'"gpu_label":"GPU","ram_label":"16G"}'
         )
         with self.assertRaises(ValueError):
@@ -205,8 +235,9 @@ class ProtocolTests(unittest.TestCase):
         packet = _encode(0, 1, 0, None, 0, 0, 0)
         self.assertEqual(
             packet,
-            b'{"v":2,"seq":0,"ts":1,"cpu":0,"gpu":null,'
-            b'"ram":0,"rx":0,"tx":0,"cpu_label":"CPU",'
+            b'{"v":3,"seq":0,"ts":1,"cpu":0,"gpu":null,'
+            b'"ram":0,"rx":0,"tx":0,"gpu_mem_used":null,'
+            b'"gpu_mem_total":null,"cpu_label":"CPU",'
             b'"gpu_label":"GPU","ram_label":"16G"}',
         )
         self.assertNotIn(b" ", packet)
@@ -219,9 +250,10 @@ class ProtocolTests(unittest.TestCase):
         base = _payload()
         for payload in (
             {**base, "v": 1},
-            {**base, "v": 3},
+            {**base, "v": 4},
             {key: value for key, value in base.items() if key != "tx"},
             {key: value for key, value in base.items() if key != "cpu_label"},
+            {key: value for key, value in base.items() if key != "gpu_mem_total"},
             {**base, "extra": 1},
         ):
             with self.subTest(payload=payload), self.assertRaises(ValueError):

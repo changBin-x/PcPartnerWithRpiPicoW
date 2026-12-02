@@ -1,11 +1,16 @@
-"""Version 2 UDP packet codec for PC metrics."""
+"""Version 3 UDP packet codec for PC metrics.
+
+v3 在 v2 的 11 个字段之外增加 ``gpu_mem_used`` 与 ``gpu_mem_total``（MiB）。
+独显处于运行时挂起时 NVML 拿不到 ``utilization.gpu``，此时 ``gpu`` 为
+null，屏幕改用显存占用比例展示 GPU 卡片，因此显存数据必须随包下发。
+"""
 
 import json
 import math
 from typing import Any, NoReturn
 
 MAX_PACKET_BYTES = 512
-PACKET_VERSION = 2
+PACKET_VERSION = 3
 LABEL_MAX_BYTES = 16
 _FIELDS = frozenset(
     (
@@ -17,6 +22,8 @@ _FIELDS = frozenset(
         "ram",
         "rx",
         "tx",
+        "gpu_mem_used",
+        "gpu_mem_total",
         "cpu_label",
         "gpu_label",
         "ram_label",
@@ -77,6 +84,38 @@ def _number(
     return number
 
 
+def _mib(value: Any, *, field: str) -> int | None:
+    """校验一个显存字段（MiB 整数），未知时允许为 None。
+
+    Args:
+        value: 待校验的值。
+        field: 字段名，用于错误信息。
+
+    Returns:
+        非负整数原样返回；``None`` 表示该值未知。
+
+    Raises:
+        ValueError: 值不是非负整数（布尔值视为非法）。
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field} 必须是非负整数（MiB）")
+    return value
+
+
+def _check_memory_pair(used: int | None, total: int | None) -> None:
+    """校验显存已用/总量必须成对出现，且已用不超过总量。
+
+    Raises:
+        ValueError: 只给出一半数据，或已用量大于总量。
+    """
+    if (used is None) != (total is None):
+        raise ValueError("gpu_mem_used 与 gpu_mem_total 必须同时给出或同时为 null")
+    if used is not None and total is not None and used > total:
+        raise ValueError("gpu_mem_used 不能大于 gpu_mem_total")
+
+
 def _label(value: Any, *, field: str) -> str:
     """Require a non-empty printable ASCII string within the length cap."""
     if not isinstance(value, str) or not value:
@@ -96,12 +135,14 @@ def encode_packet(
     ram: int | float,
     rx: int | float,
     tx: int | float,
+    gpu_mem_used: int | None = None,
+    gpu_mem_total: int | None = None,
     *,
     cpu_label: str,
     gpu_label: str,
     ram_label: str,
 ) -> bytes:
-    """Validate and encode one v2 metrics packet.
+    """Validate and encode one v3 metrics packet.
 
     Args:
         seq: Non-negative packet sequence number.
@@ -111,6 +152,9 @@ def encode_packet(
         ram: RAM utilization percentage from 0 through 100.
         rx: Receive throughput in decimal MB/s.
         tx: Transmit throughput in decimal MB/s.
+        gpu_mem_used: GPU memory in use, in MiB; None when unknown.
+        gpu_mem_total: Total GPU memory, in MiB; None when unknown. Must be
+            given together with ``gpu_mem_used``.
         cpu_label: Host CPU identity, printable ASCII, 1–16 bytes.
         gpu_label: Host GPU identity, printable ASCII, 1–16 bytes.
         ram_label: Host RAM tier identity, printable ASCII, 1–16 bytes.
@@ -121,6 +165,9 @@ def encode_packet(
     Raises:
         ValueError: If a field is invalid or the encoded packet exceeds 512 bytes.
     """
+    mem_used = _mib(gpu_mem_used, field="gpu_mem_used")
+    mem_total = _mib(gpu_mem_total, field="gpu_mem_total")
+    _check_memory_pair(mem_used, mem_total)
     payload = {
         "v": PACKET_VERSION,
         "seq": _integer(seq, minimum=0, field="seq"),
@@ -130,6 +177,8 @@ def encode_packet(
         "ram": _number(ram, minimum=0, maximum=100, field="ram"),
         "rx": _number(rx, minimum=0, field="rx"),
         "tx": _number(tx, minimum=0, field="tx"),
+        "gpu_mem_used": mem_used,
+        "gpu_mem_total": mem_total,
         "cpu_label": _label(cpu_label, field="cpu_label"),
         "gpu_label": _label(gpu_label, field="gpu_label"),
         "ram_label": _label(ram_label, field="ram_label"),
@@ -166,16 +215,16 @@ def _reject_constant(value: str) -> NoReturn:
 
 
 def decode_packet(data: bytes) -> dict[str, int | float | str | None]:
-    """Decode and validate a v2 UTF-8 JSON packet.
+    """Decode and validate a v3 UTF-8 JSON packet.
 
     Args:
         data: Non-empty bytes containing a packet no larger than 512 bytes.
 
     Returns:
-        A mapping with exactly the eleven v2 fields. ``ts`` is a Unix
+        A mapping with exactly the thirteen v3 fields. ``ts`` is a Unix
         timestamp in seconds; ``rx`` and ``tx`` are throughput values in
-        decimal MB/s. GPU may be None. Labels are printable ASCII strings
-        of length 1–16.
+        decimal MB/s. GPU utilization and the two GPU memory fields may be
+        None. Labels are printable ASCII strings of length 1–16.
 
         Only lower bounds are checked for ``seq``, ``ts``, ``rx``, and ``tx``;
         no upper bound is imposed on them. The percentage fields ``cpu``,
@@ -217,8 +266,11 @@ def decode_packet(data: bytes) -> dict[str, int | float | str | None]:
         "ram": _number(payload["ram"], minimum=0, maximum=100, field="ram"),
         "rx": _number(payload["rx"], minimum=0, field="rx"),
         "tx": _number(payload["tx"], minimum=0, field="tx"),
+        "gpu_mem_used": _mib(payload["gpu_mem_used"], field="gpu_mem_used"),
+        "gpu_mem_total": _mib(payload["gpu_mem_total"], field="gpu_mem_total"),
         "cpu_label": _label(payload["cpu_label"], field="cpu_label"),
         "gpu_label": _label(payload["gpu_label"], field="gpu_label"),
         "ram_label": _label(payload["ram_label"], field="ram_label"),
     }
+    _check_memory_pair(result["gpu_mem_used"], result["gpu_mem_total"])
     return result

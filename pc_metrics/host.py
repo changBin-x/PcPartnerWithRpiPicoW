@@ -497,6 +497,8 @@ def run(
                         ram=sample["ram"],
                         rx=sample["rx"],
                         tx=sample["tx"],
+                        gpu_mem_used=sample["gpu_mem_used"],
+                        gpu_mem_total=sample["gpu_mem_total"],
                         cpu_label=identity["cpu_label"],
                         gpu_label=identity["gpu_label"],
                         ram_label=identity["ram_label"],

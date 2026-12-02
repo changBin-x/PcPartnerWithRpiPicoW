@@ -13,7 +13,15 @@ from pc_metrics import config, host
 from pc_metrics.collectors import InterfaceNotFoundError
 from pc_metrics.protocol import decode_packet
 
-SAMPLE = {"cpu": 12.5, "gpu": 30.0, "ram": 40.0, "rx": 1.5, "tx": 0.5}
+SAMPLE = {
+    "cpu": 12.5,
+    "gpu": 30.0,
+    "gpu_mem_used": 963,
+    "gpu_mem_total": 2004,
+    "ram": 40.0,
+    "rx": 1.5,
+    "tx": 0.5,
+}
 
 SETTINGS = {
     "ETHERNET_INTERFACE": "以太网",

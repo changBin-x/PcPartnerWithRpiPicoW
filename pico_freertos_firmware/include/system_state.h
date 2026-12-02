@@ -20,7 +20,11 @@ typedef struct {
   uint32_t ts;
   float cpu;
   float gpu;
-  bool gpu_valid;
+  bool gpu_valid; /**< false 表示主机拿不到利用率（独显运行时挂起）。 */
+  /** 显存数据是否可用；可用时渲染层改用「已用/总量」展示 GPU 卡片。 */
+  bool gpu_mem_valid;
+  uint32_t gpu_mem_used_mb;  /**< 已用显存（MiB）。 */
+  uint32_t gpu_mem_total_mb; /**< 显存总量（MiB），有效时必然大于 0。 */
   float ram;
   float rx_mbps;
   float tx_mbps;

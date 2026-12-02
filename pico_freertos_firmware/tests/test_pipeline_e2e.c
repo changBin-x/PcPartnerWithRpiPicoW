@@ -46,8 +46,9 @@ int main(void) {
     return 1;
   }
   const char* packet =
-      "{\"v\":2,\"seq\":42,\"ts\":1700000000,\"cpu\":43.0,\"gpu\":0.0,"
+      "{\"v\":3,\"seq\":42,\"ts\":1700000000,\"cpu\":43.0,\"gpu\":null,"
       "\"ram\":61.0,\"rx\":1.2,\"tx\":0.4,"
+      "\"gpu_mem_used\":963,\"gpu_mem_total\":2004,"
       "\"cpu_label\":\"CPU\",\"gpu_label\":\"GPU\",\"ram_label\":\"16G\"}";
   MetricsParser parser;
   metrics_parser_init(&parser);
@@ -56,6 +57,9 @@ int main(void) {
         kMetricsParseOk);
   CHECK(data.seq == 42);
   CHECK(data.cpu > 42.9f && data.cpu < 43.1f);
+  CHECK(!data.gpu_valid);
+  CHECK(data.gpu_mem_valid);
+  CHECK(data.gpu_mem_total_mb == 2004U);
 
   system_state_init();
   system_state_update_metrics(&data, 1000);

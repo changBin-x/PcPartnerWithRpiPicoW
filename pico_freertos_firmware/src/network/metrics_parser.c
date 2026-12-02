@@ -1,11 +1,16 @@
 /**
  * @file metrics_parser.c
- * @brief UDP 指标 JSON 协议（协议版本 2）的严格校验解析器。
+ * @brief UDP 指标 JSON 协议（协议版本 2/3）的严格校验解析器。
  *
- * 期望载荷（11 个字段全部必填，"gpu" 允许为 null）：
- *   {"v":2,"seq":1,"ts":1700000000,"cpu":25.4,
- *    "gpu":48.0,"ram":65.2,"rx":10.5,"tx":2.1,
+ * 期望载荷（v3 共 13 个字段全部必填，"gpu" 与显存两项允许为 null）：
+ *   {"v":3,"seq":1,"ts":1700000000,"cpu":25.4,
+ *    "gpu":null,"ram":65.2,"rx":10.5,"tx":2.1,
+ *    "gpu_mem_used":963,"gpu_mem_total":2004,
  *    "cpu_label":"Orin NX","gpu_label":"Orin nvgpu","ram_label":"16G"}
+ *
+ * 仍然接受 v2（11 个字段，没有显存两项）：显存字段缺失时 gpu_mem_valid
+ * 为 false，渲染层按老逻辑显示 --，这样刷了固件但主机端还没升级时屏幕
+ * 不会整屏失效。
  *
  * 解析策略刻意从严：协议版本未知、字段缺失、数值越界、标签非法、序号非递增，
  * 或报文尾部夹带非空白字节的报文一律拒绝。
@@ -18,8 +23,9 @@
 
 #include "cJSON.h"
 
-/* 本解析器支持的协议版本。 */
-#define kMetricsProtocolVersion 2
+/* 本解析器支持的协议版本：v3 为当前版本，v2 为向后兼容。 */
+#define kMetricsProtocolVersion 3
+#define kMetricsProtocolVersionLegacy 2
 
 /* 百分比类字段可接受的闭区间浮点范围。 */
 #define kMetricsPercentMin 0.0
@@ -181,6 +187,8 @@ MetricsParseResult metrics_parser_parse(MetricsParser* parser,
   cJSON* item_cpu_label = NULL;
   cJSON* item_gpu_label = NULL;
   cJSON* item_ram_label = NULL;
+  cJSON* item_gpu_mem_used = NULL;
+  cJSON* item_gpu_mem_total = NULL;
   const char* parse_end = NULL;
   PcMetricsData parsed = {0};
   MetricsParseResult result = kMetricsParseOk;
@@ -210,8 +218,10 @@ MetricsParseResult metrics_parser_parse(MetricsParser* parser,
   item_cpu_label = cJSON_GetObjectItemCaseSensitive(root, "cpu_label");
   item_gpu_label = cJSON_GetObjectItemCaseSensitive(root, "gpu_label");
   item_ram_label = cJSON_GetObjectItemCaseSensitive(root, "ram_label");
+  item_gpu_mem_used = cJSON_GetObjectItemCaseSensitive(root, "gpu_mem_used");
+  item_gpu_mem_total = cJSON_GetObjectItemCaseSensitive(root, "gpu_mem_total");
 
-  /* 协议 v2 的 11 个字段必须齐全（gpu 允许为 JSON null）。 */
+  /* 协议 v2/v3 共有的 11 个字段必须齐全（gpu 允许为 JSON null）。 */
   if ((item_v == NULL) || (item_seq == NULL) || (item_ts == NULL) ||
       (item_cpu == NULL) || (item_gpu == NULL) || (item_ram == NULL) ||
       (item_rx == NULL) || (item_tx == NULL) || (item_cpu_label == NULL) ||
@@ -220,11 +230,18 @@ MetricsParseResult metrics_parser_parse(MetricsParser* parser,
     goto cleanup;
   }
 
-  /* v 必须精确等于受支持的协议版本。 */
-  if (!cJSON_IsNumber(item_v) ||
-      (cJSON_GetNumberValue(item_v) != (double)kMetricsProtocolVersion)) {
+  /* v 必须精确等于受支持的协议版本；v2 是尚未升级主机端的兼容路径。 */
+  if (!cJSON_IsNumber(item_v)) {
     result = kMetricsErrInvalidVersion;
     goto cleanup;
+  }
+  {
+    const double version = cJSON_GetNumberValue(item_v);
+    if ((version != (double)kMetricsProtocolVersion) &&
+        (version != (double)kMetricsProtocolVersionLegacy)) {
+      result = kMetricsErrInvalidVersion;
+      goto cleanup;
+    }
   }
 
   if (!read_uint32(item_seq, &seq)) {
@@ -257,6 +274,34 @@ MetricsParseResult metrics_parser_parse(MetricsParser* parser,
       goto cleanup;
     }
     parsed.gpu_valid = true;
+  }
+
+  /* 显存两项要么同时缺失/为 null（v2 或驱动不提供），要么同时是自洽的
+   * MiB 整数；只给一半属于非法报文。 */
+  {
+    const bool used_absent =
+        (item_gpu_mem_used == NULL) || cJSON_IsNull(item_gpu_mem_used);
+    const bool total_absent =
+        (item_gpu_mem_total == NULL) || cJSON_IsNull(item_gpu_mem_total);
+    if (used_absent != total_absent) {
+      result = kMetricsErrInvalidValue;
+      goto cleanup;
+    }
+    if (used_absent) {
+      parsed.gpu_mem_valid = false;
+    } else {
+      uint32_t mem_used = 0U;
+      uint32_t mem_total = 0U;
+      if (!read_uint32(item_gpu_mem_used, &mem_used) ||
+          !read_uint32(item_gpu_mem_total, &mem_total) || (mem_total == 0U) ||
+          (mem_used > mem_total)) {
+        result = kMetricsErrInvalidValue;
+        goto cleanup;
+      }
+      parsed.gpu_mem_used_mb = mem_used;
+      parsed.gpu_mem_total_mb = mem_total;
+      parsed.gpu_mem_valid = true;
+    }
   }
 
   if (!read_percent(item_ram, &parsed.ram)) {

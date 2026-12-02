@@ -28,7 +28,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from pc_metrics.protocol import encode_packet  # noqa: E402
 
 PORT = 8765
-EXPECTED = 5
+EXPECTED = 6
 
 
 def build_sink(output):
@@ -64,14 +64,19 @@ def collect_packets():
     labels = {"cpu_label": "CPU", "gpu_label": "GPU", "ram_label": "16G"}
     return [
         ("典型值", encode_packet(seq=1, sampled_at=1762400000, cpu=42, gpu=15,
-                                 ram=61, rx=1.5, tx=0.25, **labels)),
+                                 ram=61, rx=1.5, tx=0.25, gpu_mem_used=963,
+                                 gpu_mem_total=2004, **labels)),
         ("无独显", encode_packet(seq=2, sampled_at=1762400001, cpu=7, gpu=None,
                                  ram=33, rx=0.0, tx=0.0, **labels)),
-        ("满载", encode_packet(seq=3, sampled_at=1762400002, cpu=100, gpu=100,
+        ("显存回退", encode_packet(seq=3, sampled_at=1762400002, cpu=18,
+                                   gpu=None, ram=52, rx=0.4, tx=0.1,
+                                   gpu_mem_used=963, gpu_mem_total=2004,
+                                   **labels)),
+        ("满载", encode_packet(seq=4, sampled_at=1762400003, cpu=100, gpu=100,
                                ram=100, rx=999.99, tx=1234.5, **labels)),
-        ("空载", encode_packet(seq=4, sampled_at=1762400003, cpu=0, gpu=0,
+        ("空载", encode_packet(seq=5, sampled_at=1762400004, cpu=0, gpu=0,
                                ram=0, rx=0, tx=0, **labels)),
-        ("浮点占比", encode_packet(seq=5, sampled_at=1762400004, cpu=42.5,
+        ("浮点占比", encode_packet(seq=6, sampled_at=1762400005, cpu=42.5,
                                    gpu=0.0, ram=61.25, rx=0.001, tx=0.002,
                                    **labels)),
     ]

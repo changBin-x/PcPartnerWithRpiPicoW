@@ -356,6 +356,41 @@ static void test_extreme_mbps_saturates_safely(void) {
   CHECK(ui_render_draw_frame(&backend, &snap));
 }
 
+/** @brief 利用率 N/A 时 GPU 卡片改显存比例；两项都缺失才回到 -- / 待机。 */
+static void test_gpu_vram_fallback(void) {
+  SystemSnapshot snap;
+  fill_snapshot(&snap);
+  snap.ui_mode = kUiModeDashboard;
+  DisplayBackend backend = make_backend();
+  const UiThemePalette* palette = ui_theme_get(snap.theme_id);
+
+  /* 只有显存、没有利用率：弧与分段条必须点亮 GPU 强调色。 */
+  snap.metrics.gpu_valid = false;
+  snap.metrics.gpu_mem_valid = true;
+  snap.metrics.gpu_mem_used_mb = 963U;
+  snap.metrics.gpu_mem_total_mb = 2004U;
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  CHECK(count_color(palette->warn) > 20);
+  /* 状态行（x=37..90）必须写出「963/2004M」，而不是「待机」。 */
+  CHECK(count_ink(37, 141, 53, 8, palette->surface) > 10);
+
+  /* 空载与满载的分段条长度必须不同，证明画的是显存比例。 */
+  snap.metrics.gpu_mem_used_mb = 0U;
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  const int empty_ink = count_ink(37, 128, 85, 8, palette->surface_hi);
+  snap.metrics.gpu_mem_used_mb = 2004U;
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  const int full_ink = count_ink(37, 128, 85, 8, palette->surface_hi);
+  CHECK(full_ink > empty_ink + 100);
+
+  /* 显存也不可用：回到 -- / 待机，且不点亮 GPU 强调色。 */
+  snap.metrics.gpu_mem_valid = false;
+  snap.metrics.gpu_mem_used_mb = 0U;
+  snap.metrics.gpu_mem_total_mb = 0U;
+  CHECK(ui_render_draw_frame(&backend, &snap));
+  CHECK(count_color(palette->warn) == 0);
+}
+
 int main(void) {
   if (!asset_store_init()) {
     fprintf(stderr, "资源初始化失败\n");
@@ -374,6 +409,7 @@ int main(void) {
   test_provision_screen_renders();
   test_font_fallback_on_ascii_only_tier();
   test_extreme_mbps_saturates_safely();
+  test_gpu_vram_fallback();
   if (g_failures != 0) {
     fprintf(stderr, "%d 项失败\n", g_failures);
     return 1;

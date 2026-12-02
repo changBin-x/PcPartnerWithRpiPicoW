@@ -180,6 +180,19 @@ def valid_cases():
                 ram_label="16G",
             ),
         ),
+        (
+            "显存回退：利用率为 null 且带显存",
+            _encode(
+                seq=7, sampled_at=1762400006, cpu=18, gpu=None, ram=52,
+                rx=0.4, tx=0.1, gpu_mem_used=963, gpu_mem_total=2004,
+            ),
+        ),
+        (
+            "旧版 v2 报文（无显存字段）",
+            b'{"v":2,"seq":8,"ts":1762400007,"cpu":9,"gpu":null,"ram":44,'
+            b'"rx":0,"tx":0,"cpu_label":"CPU","gpu_label":"GPU",'
+            b'"ram_label":"16G"}',
+        ),
     ]
 
 
@@ -309,6 +322,21 @@ def invalid_cases():
         (
             "seq 为负数",
             _invalid_payload(seq=-3),
+            PARSE_INVALID_VALUE,
+        ),
+        (
+            "显存只给已用量",
+            _invalid_payload(gpu_mem_used=963),
+            PARSE_INVALID_VALUE,
+        ),
+        (
+            "显存已用超过总量",
+            _invalid_payload(gpu_mem_used=4096, gpu_mem_total=2004),
+            PARSE_INVALID_VALUE,
+        ),
+        (
+            "显存总量为零",
+            _invalid_payload(gpu_mem_used=0, gpu_mem_total=0),
             PARSE_INVALID_VALUE,
         ),
     ]
