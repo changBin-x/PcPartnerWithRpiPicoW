@@ -3,7 +3,7 @@
 - 渲染/解析/状态机/农历/时间换算：desktop-sim/build/sim_bridge.dll
   （由 pico_freertos_firmware 的原始 C 源码直接编译，零改动）。
 - 指标采集：仓库 pc_metrics 的真实采集器（psutil + nvidia-smi 路径 +
-  身份标签探测），按 UDP v2 协议真实编码后发往 127.0.0.1:8765，
+  身份标签探测），按 UDP v3 协议真实编码后发往 127.0.0.1:8765，
   再由 DLL 里的固件真实 metrics_parser.c 解析。
 - 时钟：PC 墙钟经固件 ntp_service 换算函数（UTC+8）。
 - 天气：注入的模拟数据（标题栏标注）。
@@ -202,7 +202,7 @@ def detect_interface() -> str:
 
 
 def start_sender(pause_event: threading.Event) -> threading.Thread:
-    """真实采集链路：pc_metrics 采集 -> v2 编码 -> UDP 环回。"""
+    """真实采集链路：pc_metrics 采集 -> v3 编码 -> UDP 环回。"""
     from pc_metrics.collectors import MetricsCollector
     from pc_metrics.labels import resolve_identity_labels
     from pc_metrics.protocol import encode_packet

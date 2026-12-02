@@ -1,4 +1,4 @@
-"""Host identity labels for UDP v2 dashboard text.
+"""Host identity labels for UDP v3 dashboard text.
 
 Detect short ASCII labels for CPU / GPU / RAM from the running machine,
 with optional environment overrides. Detection failures never raise; they

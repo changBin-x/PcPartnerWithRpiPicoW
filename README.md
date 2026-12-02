@@ -152,7 +152,7 @@
 | 微控制器         | Raspberry Pi Pico W（RP2040）                          | 当前固件为 C + FreeRTOS                           |
 | 显示屏           | ST7735S `128×160` SPI TFT                              | 接线见上表                                        |
 | 固件构建（可选） | pico-sdk ≥2.3.1、FreeRTOS-Kernel、`arm-none-eabi-gcc`  | 当前 Release 产物由 `12.2.1` 交叉编译             |
-| GPU 采集（可选） | NVIDIA 驱动 + `nvidia-smi`                             | 缺失时 GPU 显示 `--`                              |
+| GPU 采集（可选） | NVIDIA 驱动 + `nvidia-smi`                             | 缺失时 GPU 显示 `--`；利用率 `[N/A]` 时改显示显存占用 |
 | 网络             | 主机有线、Pico Wi‑Fi 位于同一可广播子网                | 访客 Wi‑Fi、客户端隔离、跨 VLAN 会阻断广播        |
 | 打包（可选）     | `requirements-build.txt`、Inno Setup 6                 | PyInstaller 目录程序与安装包                      |
 
@@ -221,7 +221,7 @@ python tools/flash_pico.py --wx      # 触发一次天气立即重试
 
 | 模式   | 触发条件                          | 屏幕内容                                                                       |
 | ------ | --------------------------------- | ------------------------------------------------------------------------------ |
-| 仪表盘 | 最近 3000 ms 内收到有效指标包     | 顶栏状态图标、时间、日期、天气行、CPU / GPU / RAM 卡片与进度条、ETH RX/TX 速率 |
+| 仪表盘 | 最近 3000 ms 内收到有效指标包     | 顶栏状态图标、时间、日期、天气行、CPU / GPU / RAM 卡片与进度条、ETH RX/TX 速率；GPU 利用率不可用时该卡片改显示显存占用比例 |
 | 时钟   | 未收到指标，或超过 3000 ms 未更新 | 天气行、大号 UTC+8 时间、日期 / 星期、干支农历                                 |
 | 配网   | 长按 GP15 或 USB 配网             | 热点名、6 位 OTP、配网状态                                                     |
 
@@ -246,46 +246,49 @@ USB CDC 串口不需要特殊波特率，用任意串口终端打开即可；终
 | Pico 一直显示时钟模式          | 主机与 Pico 不在同一广播域、Pico Wi‑Fi 未连接，或 UDP 8765 被防火墙拦截；确认桌面伴侣选中的物理网卡有默认网关    |
 | 天气行显示「天气暂不可用」     | Pico 未联网（Wi-Fi 未连接或 NTP 未就绪）、IP 定位（腾讯位置服务 / api.ip.sb / ipinfo.io）或 Open-Meteo 请求失败；也可能是 DNS / TLS / 网络出口问题 |
 | 时间显示 `--:--` 或 `--:--:--` | Pico 未联网或 NTP 请求失败；确认 Wi‑Fi 与 UDP 123 出站未被拦截                                                   |
-| GPU 显示 `--`                  | 没有 NVIDIA 显卡 / 驱动、`nvidia-smi` 不在 PATH，或 Jetson Orin 返回 `[N/A]`；这是预期行为                       |
+| GPU 卡片显示 `GPU VRAM`        | 独显处于运行时挂起，`utilization.gpu` 为 `[N/A]`，卡片改画显存占用比例与「已用/总量」；唤醒独显后自动回到利用率    |
+| GPU 显示 `--`                  | 没有 NVIDIA 显卡 / 驱动，或 `nvidia-smi` 不在 PATH，且显存也读不到；这是预期行为                                 |
 | 桌面伴侣找不到设备             | 换一根支持数据传输的 USB 线；确认 VID 为 `0x2E8A`；SoftAP 配网时确认已连接设备热点并输入 6 位 OTP                |
 | PowerShell 脚本被策略拦截      | 使用 `powershell -ExecutionPolicy Bypass -File tools/start_metrics.ps1`，或先调整本机执行策略                    |
 | 固件构建失败                   | 检查 pico-sdk ≥2.3.1、`lib/cyw43-driver` 等子模块、FreeRTOS-Kernel 的 RP2040 port 与 `arm-none-eabi-gcc`         |
 
 ## 协议与代码常量
 
-### 指标包（UDP v2）
+### 指标包（UDP v3）
 
-主机稳态约每秒向所在子网的定向广播地址发送一个 UTF-8 JSON 包，端口 `8765`。字段固定为 11 个，只支持 `v=2`：
+主机稳态约每秒向所在子网的定向广播地址发送一个 UTF-8 JSON 包，端口 `8765`。字段固定为 13 个；设备端同时接受 `v=3` 与旧版 `v=2`（`v=2` 没有显存两项，GPU 卡片按旧逻辑显示）。
 
-| 字段        | 类型           | 说明                                                |
-| ----------- | -------------- | --------------------------------------------------- |
-| `v`         | int            | 协议版本，固定为 `2`                                |
-| `seq`       | int            | 序号，从 0 递增，仅在发送成功后加一                 |
-| `ts`        | int            | 采样时间，Unix 秒                                   |
-| `cpu`       | number         | CPU 使用率 0–100                                    |
-| `gpu`       | number \| null | GPU 使用率 0–100，无数据时为 `null`                 |
-| `ram`       | number         | 内存占用率 0–100                                    |
-| `rx`        | number         | 有线网卡接收速率，MB/s                              |
-| `tx`        | number         | 有线网卡发送速率，MB/s                              |
-| `cpu_label` | string         | CPU 身份短文案，可打印 ASCII，1–16 字节             |
-| `gpu_label` | string         | GPU 身份短文案，可打印 ASCII，1–16 字节             |
-| `ram_label` | string         | 内存档位短文案（如 `16G`），可打印 ASCII，1–16 字节 |
+| 字段            | 类型           | 说明                                                |
+| --------------- | -------------- | --------------------------------------------------- |
+| `v`             | int            | 协议版本，当前为 `3`（设备端兼容 `2`）              |
+| `seq`           | int            | 序号，从 0 递增，仅在发送成功后加一                 |
+| `ts`            | int            | 采样时间，Unix 秒                                   |
+| `cpu`           | number         | CPU 使用率 0–100                                    |
+| `gpu`           | number \| null | GPU 使用率 0–100，无数据时为 `null`                 |
+| `ram`           | number         | 内存占用率 0–100                                    |
+| `rx`            | number         | 有线网卡接收速率，MB/s                              |
+| `tx`            | number         | 有线网卡发送速率，MB/s                              |
+| `gpu_mem_used`  | int \| null    | 已用显存，MiB；未知时为 `null`                      |
+| `gpu_mem_total` | int \| null    | 显存总量，MiB；未知时为 `null`，必须与上一项成对出现 |
+| `cpu_label`     | string         | CPU 身份短文案，可打印 ASCII，1–16 字节             |
+| `gpu_label`     | string         | GPU 身份短文案，可打印 ASCII，1–16 字节             |
+| `ram_label`     | string         | 内存档位短文案（如 `16G`），可打印 ASCII，1–16 字节 |
 
-示例：
+示例（独显运行时挂起：利用率为 `null`，显存仍可读）：
 
 ```json
-{"v":2,"seq":42,"ts":1793713669,"cpu":16.0,"gpu":null,"ram":57.0,"rx":0.1,"tx":0.0,"cpu_label":"Orin NX","gpu_label":"Orin nvgpu","ram_label":"16G"}
+{"v":3,"seq":42,"ts":1793713669,"cpu":16.0,"gpu":null,"ram":57.0,"rx":0.1,"tx":0.0,"gpu_mem_used":1090,"gpu_mem_total":2004,"cpu_label":"Orin NX","gpu_label":"Orin nvgpu","ram_label":"16G"}
 ```
 
-约束：数据包不超过 512 字节（`<= 512 B`）；`cpu` / `gpu` / `ram` 限定 0–100；`seq` / `ts` / `rx` / `tx` 只校验下界（`seq >= 0`、`ts >= 1`、速率非负），允许任意大的正数；三个 `*_label` 必须为非空可打印 ASCII 且不超过 16 字节。主机启动时自动探测标签，可用 `PICO_*_LABEL` 覆盖；探测失败回退 `CPU` / `GPU` / `RAM`。
+约束：数据包不超过 512 字节（`<= 512 B`）；`cpu` / `gpu` / `ram` 限定 0–100；`seq` / `ts` / `rx` / `tx` 只校验下界（`seq >= 0`、`ts >= 1`、速率非负），允许任意大的正数；显存两项必须同时为 `null` 或同时为非负整数 MiB，且总量大于 0、已用不超过总量；三个 `*_label` 必须为非空可打印 ASCII 且不超过 16 字节。主机启动时自动探测标签，可用 `PICO_*_LABEL` 覆盖；探测失败回退 `CPU` / `GPU` / `RAM`。
 
-主机生产路径只做编码；`pc_metrics.protocol.decode_packet` 供测试与诊断使用，拒绝重复字段、`NaN` / `Infinity`、多余或缺失字段与越界数值。Pico 端会丢弃非 v2、重复序号、明显过期以及校验失败的包。协议没有校验和 / CRC，完整性依赖 UDP 报文本身与 JSON 字段严格校验。
+主机生产路径只做编码；`pc_metrics.protocol.decode_packet` 供测试与诊断使用，拒绝重复字段、`NaN` / `Infinity`、多余或缺失字段与越界数值。Pico 端会丢弃非 `v=2` / `v=3`、重复序号、明显过期以及校验失败的包。协议没有校验和 / CRC，完整性依赖 UDP 报文本身与 JSON 字段严格校验。
 
 ### 控制与心跳
 
 设备在 UDP `8765` 上同时解析两类包：
 
-- 指标包：`v=2` JSON，字段见上表。
+- 指标包：`v=3` JSON，字段见上表（设备端同时接受旧版 `v=2`）。
 - 控制包 `CTL`：例如 `{"c":"theme","id":0}` 确认 NOVA 01 主题，`{"c":"wx","city":"扬州","wt":"晴","t":23,"ts":1793713669}` 推送天气，`{"c":"probe"}` 探活。
 
 设备通过 `HBEAT` 单播回伴侣的临时源端口，例如：
@@ -345,7 +348,7 @@ pc_partner/
 │  ├─ config.py             # 网卡、端口、采样间隔
 │  ├─ collectors.py         # CPU / GPU / 内存 / 网卡速率采集
 │  ├─ broadcaster.py        # 子网广播地址计算与 UDP 发送
-│  ├─ protocol.py           # v2 JSON 指标包编解码与校验
+│  ├─ protocol.py           # v3 JSON 指标包编解码与校验
 │  ├─ labels.py             # 身份标签探测与环境变量覆盖
 │  └─ host.py               # 主程序入口
 ├─ pico/                    # 本地密钥配置说明（*_secrets.py 不纳入版本库）
@@ -430,7 +433,7 @@ python tools/build_lunar_table.py
 - **没有硬件 RTC**：RP2040 没有片内 RTC，断网时无法得到真实时间；未完成 NTP 校时前，时间显示 `--:--` 或 `--:--:--`。这不是固件缺陷。
 - **只支持 2.4 GHz**：Pico W 的无线模块只支持 2.4 GHz；主机与 Pico 必须在同一可广播子网，访客 Wi‑Fi、客户端隔离和跨 VLAN 会阻断 UDP 广播。
 - **凭据没有硬件加密**：Wi‑Fi 凭据保存在 Sector 510，RP2040 外挂 QSPI 没有片上加密熔丝，可通过 BOOTSEL 物理读出；只在可信环境部署。
-- **GPU 只支持 NVIDIA**：采集器通过 `nvidia-smi -i 0` 读取利用率，查询超时 2.5 秒、每 3 秒刷新一次，单次失败沿用最近 20 秒内的成功值。独显处于运行时挂起时 `nvidia-smi` 返回 `[N/A]`（实测 i5-5200U + 470 驱动为 10 ms 返回），此时**按 0% 上报**并在启动日志说明——显卡确实没被使用，等有程序唤醒它会自动恢复真实数值。只有 `nvidia-smi` 缺失、驱动未加载或连续三次超时，仪表盘才显示 `--`，CPU / RAM / ETH 不受影响。
+- **GPU 只支持 NVIDIA**：采集器通过一次 `nvidia-smi -i 0 --query-gpu=utilization.gpu,memory.used,memory.total` 同时读取利用率与显存，查询超时 2.5 秒、每 3 秒刷新一次，单次失败沿用最近 20 秒内的成功值。独显处于运行时挂起时 `utilization.gpu` 返回 `[N/A]`（实测 i5-5200U + 470 驱动为 10 ms 返回），但 `memory.used` / `memory.total` 仍可读，此时协议里 `gpu` 为 `null`、显存两项照常下发，GPU 卡片改标 `GPU VRAM`，弧与进度条画显存占用比例，状态行显示「已用/总量」（如 `1090/2004M`）；有程序唤醒独显后自动回到利用率显示。只有 `nvidia-smi` 缺失、驱动未加载或连续三次超时，卡片才显示 `--` / 待机，CPU / RAM / ETH 不受影响。
 - **HKO 在线复核的证书问题**：农历优先使用随固件部署的 1901–2100 年 HKO 本地逐日表，离线可用；早期在线复核曾遇到中间 CA 被撤销，失败会自动降级本地表并打印 `HKO err`，显示仍以本地表为准。
 - **DNS 没有代码级超时**：天气、农历和 NTP 的连接与读写有超时，但 `getaddrinfo` 本身没有代码级超时。极端情况下后台任务可能长时间不返回；绘屏和指标主循环不受影响。NTP 的 DNS 若挂起超过 8000 ms，看门狗会复位设备并按正常启动流程重试。
 - **明文广播**：指标和控制包是局域网明文 UDP，没有认证或加密；只用于可信内网。
