@@ -1,10 +1,11 @@
 {
-  "activeTask": "原子提交剩余变更并推送 origin/main",
+  "activeTask": "修复天气：mbedTLS 3.6 缺少 MBEDTLS_SHA384_C 导致 3/5 张根证书解析失败",
   "status": "IN_PROGRESS",
-  "reason": "用户要求按中文 Conventional Commits 提交全部剩余变更并推送",
+  "reason": "根因已用实机日志确认并修复，等待重编 + 免拆刷机验证",
   "nextSteps": [
-    "gitignore/字库/脚本/文档/mcp 原子提交",
-    "git push"
+    "build.sh 重编（新增 MBEDTLS_SHA384_C）",
+    "tools/flash_pico.py 免拆刷机（bootsel 已可用）",
+    "tools/flash_pico.py --info 确认 wx=true、wx_err=none；若仍 false 再用 --wx --log 40 看证书失败张数"
   ],
-  "updatedAt": "2026-11-17T13:23:26.993Z"
+  "updatedAt": "2026-12-02T13:23:58.254Z"
 }

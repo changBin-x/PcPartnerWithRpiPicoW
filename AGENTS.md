@@ -131,6 +131,7 @@ alwaysApply: true
   - 编写代码时必须使用 google-style-guide 技能注释所有的类和函数以及变量，代码要求新手也能看懂。
   - 编写文档时必须使用 chinese-documentation 技能，要求新手也能看懂。
   - 项目变更之后必须使用 chinese-commit-conventions 原子提交变更并推送。
+- **mbedTLS 裁剪配置**：`mbedtls_project_config.h` 是唯一的 mbedTLS 配置入口，不包含 SDK 的 `mbedtls_config.h`。mbedTLS 3.6 起 **SHA-384 是独立模块**：只定义 `MBEDTLS_SHA512_C` 时 `MBEDTLS_MD_CAN_SHA384` 不会自动生成，`ecdsa-with-SHA384` / `sha384WithRSAEncryption` 两个签名算法不会注册，所有 SHA-384 证书会在 `mbedtls_x509_crt_parse()` 中失败。实测：天气根证书包 5 张里有 3 张报失败（ISRG X2、GTS R4、GTS R1），天气任务因此永远卡在初始化重试。**改裁剪配置时必须同时保留 `MBEDTLS_SHA384_C`**。
 - **文件头部注释规范**：C++ 使用 `/** */` 头部注释，Python 使用 `""" """` 头部注释。以下字段为 VSCode koroFileHeader 插件配置参考（在 `.vscode/settings.json` 中配置，字段由插件自动填充，无需手写）：
 
 ```jsonc
@@ -204,3 +205,47 @@ Fall back to Grep/Glob/Read **only** when the graph doesn't cover what you need.
 2. **入口单次校验**：外部数据（网络包、文件、用户输入、命令行参数）只在**系统边界处校验一次**。校验通过后，靠类型系统与不变量向内部流转，内部函数直接信任上游结果，**禁止**层层重复判断同一条件（同一个字段/范围/非空检查在调用链里出现两次即为违规）。校验逻辑集中在入口，错误在此统一处理。
 3. **拒绝提前抽象**：单次使用的逻辑就近内联，不随意提前拆分无意义的 helper。只有当一个逻辑被**实际复用 2 次以上**，或拆分后能独立测试且有明确语义边界时，才抽成函数/模块。不要为"看起来整洁"制造只有一处调用、名字还抽象的函数或中间层。
 4. **控制复杂度**：非必要不用 `try/catch`（或对应语言的异常捕获）——只在确实要处理可恢复错误、或需要在边界统一转换错误类型时使用；不要用异常做正常流程控制。能在一个函数里清晰搞定的逻辑，不要硬拆成多个函数、多个类或多个文件。拆分的前提是"单函数已难以理解"，而不是"拆开看着更模块化"。
+
+## 14. 封壳设备固件升级约束（强制）
+
+设备已装入 `enclosure/` 的 v2 Lite 两件套外壳：Pico W **倒扣**滑入底轨（芯片与
+USB 朝下、排针朝上），后盖仅 **2 颗 M2.5 × 8 mm 自攻丝**固定，BOOTSEL 键朝下、
+正常使用不可达。以下约束由硬件事实决定，**不得**用“更聪明的软件方案”绕过。
+
+### 三条硬约束（有据可查，不接受重新讨论）
+
+1. **首次软件升级在物理上不可能。** RP2040 的 ROM USB 引导只在“按住 BOOTSEL 上电”
+   或“Flash 中没有有效镜像”时进入。pico-sdk **2.3.1** 的 `pico_stdio_usb` 既没有
+   1200 bps touch 复位，也没有 vendor reset 接口（已核对
+   `src/rp2_common/pico_stdio_usb/stdio_usb.c` 全文），所以 `picotool reboot -u`
+   对运行中的固件无效。任何声称“旧固件也能免开壳”的方案都是伪命题。
+2. **A/B 双分区 OTA 在容量上不成立。** RP2040 只有 2 MB Flash，Release 镜像约
+   1.03 MB（`.uf2` 2,094,080 B），两个可回滚槽位加引导器必然超出 2 MB；单分区
+   自覆盖在写入途中掉电即变砖，而封壳设备没有恢复通道。**禁止**引入 OTA 自刷写。
+3. **唯一可持续通道 = ROM UF2 + 运行期 `bootsel` 指令。** 即：物理接触一次装上新
+   固件，之后每次升级都由固件自己 `reset_usb_boot()` 进 UF2 模式。
+
+### 强制规则
+
+1. 所有发布固件**必须**保留 `{"prv":"bootsel"}` 与 `info.cmdset`；删除或改名视为
+   阻断性回归。
+2. 新增/修改 USB CDC 指令**必须**递增 `cmdset`（只增不减），并在 `info` 中回报。
+   上位机以 `cmdset` 判断能力，不以版本号为唯一依据（版本号可因未验收而滞后）。
+3. 发版验收必须跑通闭环：`python tools/verify_device.py` 无 FAIL →
+   `python tools/flash_pico.py` 成功 → `--info` 的 `cmdset` ≥ 该版本声明值。
+4. 首次烧录（无 `bootsel` 的旧固件）流程固定为：拧下后盖 2 颗螺丝 → Pico 沿底轨
+   滑出 → 按住 BOOTSEL 插 USB → 拷入 UF2 → 装回。**禁止**拆焊、短接 Flash CS 等
+   不可逆手段。
+5. 外壳改型**必须**保留后盖可拆（2 颗螺丝），或为 BOOTSEL 增加 Φ2 mm 复位孔；
+   不得把 BOOTSEL 永久封死。
+6. `bootsel` 与 USB CDC 任务**不得**依赖联网、NTP 或天气状态；断网时也必须能刷机。
+7. 刷机不得触碰 Sector 510/511（Wi-Fi 凭据与主题）；`bootsel` 只做芯片复位，
+   不擦除任何持久化数据。
+
+### 现场诊断约定
+
+- 设备问题优先用 `info`（`cmdset`/`time`/`wx`/`wx_err`）与
+  `tools/verify_device.py` 定位，**不要**要求用户拆机接串口。
+- 已知实测基线（2026-12-02）：`nvidia-smi` 在 Optimus 运行时挂起时 10 ms 返回
+  `[N/A]`，采集器按 0% 上报；天气证书链为 Let's Encrypt YR1 / GTS WE1，
+  补齐 ISRG Root X1 等 5 张根证书后可通过校验。
