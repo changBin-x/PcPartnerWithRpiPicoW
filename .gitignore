@@ -16,6 +16,7 @@ CONTEXT.md
 .mcp/
 .temp/
 .workbuddy/
+.workbuddy-ai/
 .codebuddy/
 # 固件构建产物
 pico_freertos_firmware/tests/build/
