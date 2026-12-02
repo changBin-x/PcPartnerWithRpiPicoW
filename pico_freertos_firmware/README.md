@@ -5,7 +5,7 @@
 固件当前具备以下能力：
 
 - **NOVA 01 单主题**：纯黑底、深炭圆角卡片与霓虹青紫强调色；短按 `GP15` 刷新主题状态，约 5 秒去抖后写入 Flash（Sector 511）。
-- **双通道天气**：桌面伴侣经 UDP 推送 Open-Meteo 实况（免 Key），或由固件通过 api.ip.sb（失败回退 ipinfo.io）定位 + Open-Meteo 免 Key 自主拉取。
+- **双通道天气**：桌面伴侣经 UDP 推送 Open-Meteo 实况（免 Key），或由固件通过腾讯位置服务（可选 Key；未配置回退 api.ip.sb / ipinfo.io）定位 + Open-Meteo 免 Key 自主拉取。
 - **免重烧配网**：通过 USB CDC `@PRV` 通道或 SoftAP 热点写入 Wi-Fi 凭据，保存在 Flash Sector 510（`0x101FE000`）。
 
 ## 当前界面
@@ -22,7 +22,7 @@
 | --- | --- |
 | 固件版本 | `1.5.0`，Pico W（RP2040）+ FreeRTOS SMP 双核 |
 | 界面主题 | NOVA 01（编号 `0`，固件内唯一主题） |
-| 天气 | 桌面伴侣推送 Open-Meteo + 固件通过 api.ip.sb（回退 ipinfo.io）定位 + Open-Meteo 免 Key 自主拉取，双通道 |
+| 天气 | 桌面伴侣推送 Open-Meteo + 固件通过腾讯位置服务（可选 Key，回退 api.ip.sb / ipinfo.io）定位 + Open-Meteo 免 Key 自主拉取，双通道 |
 | 配网 | USB CDC `@PRV` 与 SoftAP 门户，凭据写入 Sector 510（`0x101FE000`） |
 | 宿主测试 | 21/21 通过（WSL + CMake + CTest，约 0.5–0.7 s） |
 | 实机核验 | 已完成交叉编译、BOOTSEL 烧录与主要链路实测；24 小时压测与 SoftAP 网页实点待验收 |
@@ -49,7 +49,7 @@ Pico W 的无线模块是 CYW43439。pico-sdk 提供了开箱即用的 `pico_cyw
 - **USB CDC 配网通道（`usb_config_link`）**：按行收发 JSON，应答统一带 `@PRV:` 前缀，支持 `info`、`scan`、`set_wifi`、`factory_reset`。
 - **UDP 8765 双通道监听（`udp_listener`）**：两段式分流，指标包交给 `metrics_parser`，SoftAP 配网包交给门户，CTL 控制包（`theme`／`wx`／`probe`）交给 `udp_control`。
 - **心跳回传（`heartbeat`）**：从合法 CTL 报文的源地址学习上位机，每 10 秒单播一条 HBEAT；收到 `probe` 立即回传，实现零配置探活。
-- **时间与服务**：`ntp_service` 对时并推进软时钟，`weather_service` 先向 api.ip.sb（失败回退 ipinfo.io）定位、再走 TLS 从 Open-Meteo 拉取天气（免 Key），`lunar_service` 以随固件打包的 HKO 表复核农历。
+- **时间与服务**：`ntp_service` 对时并推进软时钟，`weather_service` 先向腾讯位置服务（未配置 Key 时回退 api.ip.sb / ipinfo.io）定位、再走 TLS 从 Open-Meteo 拉取天气（免 Key），`lunar_service` 以随固件打包的 HKO 表复核农历。
 - **监督（`supervisor`）**：每秒检查 Wi-Fi、UDP、NTP、天气、UI 与双核心跳共 7 个槽位，全部健康才喂狗，硬件看门狗超时 8000 ms。
 
 ### Core 1：渲染与按键
@@ -202,18 +202,21 @@ export FREERTOS_KERNEL_PATH="$HOME/pico-toolchain/FreeRTOS-Kernel"
 
 - **USB CDC**：设备以 USB 串口枚举，桌面伴侣发送 `{"prv":"info"}` 之类的单行 JSON，设备以 `@PRV:` 开头的单行 JSON 应答。
 - **SoftAP**：长按 `GP15` 3 秒进入热点配网，网页端用 6 位配对码校验身份；试连失败会回滚旧凭据，不会把设备锁在离线状态。
-- **天气**：固件通过 api.ip.sb（回退 ipinfo.io）定位 + Open-Meteo 免 Key 自主拉取；桌面伴侣也可用 Open-Meteo 取数后以 `wx` 控制包推送，两者都不需要天气 Key。
+- **天气**：固件优先用腾讯位置服务（在 `pico/tencent_secrets.py` 配置 Key）定位到区县并显示中文城市名；未配置或定位失败时回退 api.ip.sb / ipinfo.io 免 Key 定位。天气本身始终由 Open-Meteo 提供，不需要天气 Key；桌面伴侣也可用 Open-Meteo 取数后以 `wx` 控制包推送。
 
 > RP2040 外挂的 QSPI Flash 没有片上加密熔丝，Sector 510 可通过 BOOTSEL 物理读出。请仅在可信环境中部署设备，不要把设备连同敏感网络凭据交给不可信的人。
 
 ### 可选路径：构建期默认值
 
-若你从源码交叉编译，并希望把默认 Wi-Fi 凭据直接打进固件，在本仓库的 `pico/` 目录按格式创建 `wifi_secrets.py`（固件天气已免 Key，无需天气密钥）：
+若你从源码交叉编译，并希望把默认 Wi-Fi 凭据或腾讯位置服务 Key 直接打进固件，在本仓库的 `pico/` 目录按格式创建：
 
 ```python
 # pico/wifi_secrets.py
 SSID = "你的 2.4 GHz 热点"
 PASSWORD = "口令"
+
+# pico/tencent_secrets.py（可选；不配则回退免 Key 定位）
+TENCENT_MAP_KEY = "腾讯位置服务 WebService Key"
 ```
 
 `build.sh` 会在配置前调用 `../tools/sync_secrets.py`，把 Wi-Fi 凭据转换成被 `.gitignore` 忽略的 `include/firmware_secrets.h`。你也可以在 `pico_freertos_firmware/` 下单独执行：
@@ -222,7 +225,7 @@ PASSWORD = "口令"
 python3 ../tools/sync_secrets.py
 ```
 
-未配置时的降级行为：SSID 为空 → 设备进入 SoftAP 配网模式，其余任务照常运行。天气由固件自主通过 api.ip.sb（回退 ipinfo.io）定位 + Open-Meteo 免 Key 拉取，无需配置天气密钥。
+未配置时的降级行为：SSID 为空 → 设备进入 SoftAP 配网模式，其余任务照常运行。腾讯 Key 为空或腾讯定位失败 → 回退 api.ip.sb / ipinfo.io 免 Key 定位；两者都失败则用默认北京坐标，`wx_err` 报 `geo`。天气数据始终由 Open-Meteo 提供，不需要天气 Key。
 
 > 不要打开、回显、截图或提交 `firmware_secrets.h` 与 `pico/*_secrets.py`。排查配置问题时，只确认文件是否存在、字段是否有效。
 
@@ -304,7 +307,7 @@ python ../tools/check_weather_tls.py
 ```
 
 它会分别用 `assets/weather_root_ca.pem` 和系统证书库连接
-`api.open-meteo.com`、`api.ip.sb` 与 `ipinfo.io`：固件包失败、系统库通过，
+`api.open-meteo.com`、`api.ip.sb`、`ipinfo.io` 与 `apis.map.qq.com`：固件包失败、系统库通过，
 就说明是信任锚不足（把对端链的根证书补进 PEM 即可）；两边都失败则是本机
 网络问题。注意主机可能走代理，设备的实际可达性以现场串口日志为准。
 
@@ -516,7 +519,7 @@ python3 tools/verify_udp_end_to_end.py
 ## 已知限制
 
 1. **RP2040 没有 RTC**。断网时无法得到真实时间，时钟页会停在 `--:--:--` 与「时间同步中」；这不是缺陷，是硬件限制。
-2. **城市定位**。固件按公网 IP 依次尝试 api.ip.sb 与 ipinfo.io 自动定位城市；两者都失败时回退默认北京坐标，此时 `wx_err` 报 `geo`。定位结果与实际位置不符时天气内容会显示别的城市。
+2. **城市定位**。配置腾讯 Key 时优先用腾讯位置服务定位到区县并显示中文城市名；未配置或失败时依次尝试 api.ip.sb / ipinfo.io。IP 定位精度受运营商出口限制，通常到区县，无法保证街道级；全部失败时回退默认北京坐标，此时 `wx_err` 报 `geo`。定位结果与实际位置不符时天气内容会显示别的城市。
 3. **证书校验依赖时间**。`mbedtls_time_source_is_valid()` 为假时固件不会发起 HTTPS 请求——1970 年的时间会让所有证书判为「尚未生效」。因此天气 HTTPS 校验证书链，仍需等 NTP 时间就绪后才会开始刷新。
 4. **Flash 凭据可物理读出**。Sector 510 没有硬件加密保护，请把设备部署在可信环境中。
 5. **实机结论的边界**。上表的实机记录覆盖主要交互链路，但不等同于整机验收；24 小时压测与 SoftAP 网页实点完成前，不要把「长期稳定」当作既成事实。

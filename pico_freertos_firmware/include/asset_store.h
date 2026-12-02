@@ -36,8 +36,8 @@ const AssetBlob* asset_store_amap_root_ca(void);
 const AssetBlob* asset_store_hko_root_ca(void);
 
 /* 天气服务根证书（PEM，含 ISRG Root X1/X2、GTS Root R1/R4 与
- * DigiCert Global Root G2）。用于校验 api.open-meteo.com、ipinfo.io 与
- * api.ip.sb 的 HTTPS 证书链；多放几张根证书是为了容忍 CA 轮换，
+ * DigiCert Global Root G2）。用于校验 api.open-meteo.com、apis.map.qq.com、
+ * api.ip.sb 与 ipinfo.io 的 HTTPS 证书链；多放几张根证书是为了容忍 CA 轮换，
  * 每张约 1–2KB Flash，代价可以忽略。
  * 调用 asset_store_init 成功前返回 NULL。 */
 const AssetBlob* asset_store_weather_root_ca(void);

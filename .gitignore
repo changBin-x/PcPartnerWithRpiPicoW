@@ -5,8 +5,7 @@
 .code-review-graph/
 __pycache__/
 *.py[cod]
-pico/wifi_secrets.py
-pico/weather_secrets.py
+pico/*_secrets.py
 logs/
 docs/superpowers/plans/
 docs/superpowers/specs/

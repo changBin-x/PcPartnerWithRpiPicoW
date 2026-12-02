@@ -118,7 +118,7 @@
 
 两个启动脚本的退出码约定一致：`0` 正常退出或 Ctrl+C，`1` 环境不满足，`2` 采集器启动失败。
 
-> 纯命令行路径不包含桌面伴侣，因此不会有 CTL 天气推送；不过固件自身会通过 api.ip.sb（失败回退 ipinfo.io）定位 + Open-Meteo 免 Key 自主拉取天气，配好 Wi-Fi 后天气行无需任何 Key 即可显示。
+> 纯命令行路径不包含桌面伴侣，因此不会有 CTL 天气推送；不过固件自身会通过腾讯位置服务（可选 Key；未配置回退 api.ip.sb / ipinfo.io）定位 + Open-Meteo 免 Key 自主拉取天气，配好 Wi-Fi 后天气行无需天气 Key 即可显示。
 
 ## 硬件、固件与配网
 
@@ -160,13 +160,14 @@ Pico W 的无线模块仅支持 2.4 GHz 频段；路由器需开启 2.4 GHz，�
 
 ### 可选：本地密钥
 
-若希望把默认 Wi-Fi 凭据打进固件，在 `pico/` 下创建本地配置（格式见 [pico/README.md](pico/README.md)）；固件天气已免 Key，不再需要天气密钥：
+若希望把默认 Wi-Fi 凭据或腾讯位置服务 Key 打进固件，在 `pico/` 下创建本地配置（格式见 [pico/README.md](pico/README.md)）；天气数据本身免 Key，腾讯 Key 只用于把 IP 定位到区县并显示中文城市名：
 
 - `wifi_secrets.py`：`SSID`、`PASSWORD`。
+- `tencent_secrets.py`（可选）：`TENCENT_MAP_KEY`。不配置时回退 api.ip.sb / ipinfo.io 免 Key 定位。
 
 构建时 `tools/sync_secrets.py` 会把它生成为被 `.gitignore` 忽略的 `firmware_secrets.h`。不要手工编辑该头文件，也不要提交、粘贴或截图任何 `*_secrets.py`。
 
-天气源有两条：固件通过 api.ip.sb（失败回退 ipinfo.io）定位 + Open-Meteo 免 Key 自主拉取；桌面伴侣通过 `CTL` 推送 Open-Meteo 中文天气。两者都不需要任何天气 Key。HTTPS 请求校验证书链和主机名，使用随固件部署的天气根证书（`weather_root_ca.pem`，含 ISRG Root X1/X2、GTS Root R1/R4 与 DigiCert Global Root G2），不提供关闭校验的开关。
+天气源有两条：固件通过腾讯位置服务（可选 Key，未配置回退 api.ip.sb / ipinfo.io）定位 + Open-Meteo 免 Key 自主拉取；桌面伴侣通过 `CTL` 推送 Open-Meteo 中文天气。天气数据本身都不需要 Key。HTTPS 请求校验证书链和主机名，使用随固件部署的天气根证书（`weather_root_ca.pem`，含 ISRG Root X1/X2、GTS Root R1/R4 与 DigiCert Global Root G2），不提供关闭校验的开关。
 
 ### 构建与烧录
 
@@ -243,7 +244,7 @@ USB CDC 串口不需要特殊波特率，用任意串口终端打开即可；终
 | 现象                           | 排查方向                                                                                                         |
 | ------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
 | Pico 一直显示时钟模式          | 主机与 Pico 不在同一广播域、Pico Wi‑Fi 未连接，或 UDP 8765 被防火墙拦截；确认桌面伴侣选中的物理网卡有默认网关    |
-| 天气行显示「天气暂不可用」     | Pico 未联网（Wi-Fi 未连接或 NTP 未就绪）、IP 定位（api.ip.sb / ipinfo.io）或 Open-Meteo 请求失败；也可能是 DNS / TLS / 网络出口问题 |
+| 天气行显示「天气暂不可用」     | Pico 未联网（Wi-Fi 未连接或 NTP 未就绪）、IP 定位（腾讯位置服务 / api.ip.sb / ipinfo.io）或 Open-Meteo 请求失败；也可能是 DNS / TLS / 网络出口问题 |
 | 时间显示 `--:--` 或 `--:--:--` | Pico 未联网或 NTP 请求失败；确认 Wi‑Fi 与 UDP 123 出站未被拦截                                                   |
 | GPU 显示 `--`                  | 没有 NVIDIA 显卡 / 驱动、`nvidia-smi` 不在 PATH，或 Jetson Orin 返回 `[N/A]`；这是预期行为                       |
 | 桌面伴侣找不到设备             | 换一根支持数据传输的 USB 线；确认 VID 为 `0x2E8A`；SoftAP 配网时确认已连接设备热点并输入 6 位 OTP                |
@@ -300,7 +301,7 @@ USB CDC 串口不需要特殊波特率，用任意串口终端打开即可；终
 - 指标与控制都是局域网明文 UDP，没有认证或加密；同一广播域内的主机可以伪造指标包或控制包。只在你信任的内网使用。
 - 桌面伴侣的 HTTP IPC 只绑定 `127.0.0.1`，端口随机，每次启动生成随机 Bearer Token；不对局域网开放。
 - Wi‑Fi 凭据保存在 RP2040 Flash Sector 510（`0x101FE000`）。RP2040 外挂 QSPI 没有片上加密熔丝，能通过 BOOTSEL 物理读出；只在可信环境部署设备。
-- 固件天气通过 api.ip.sb（失败回退 ipinfo.io）定位 + Open-Meteo 免 Key 拉取，不持有天气密钥，也无需为天气配置任何 Key。
+- 固件天气数据通过 Open-Meteo 免 Key 拉取；可选的腾讯位置服务 Key 保存在被 `.gitignore` 忽略的 `pico/tencent_secrets.py`，构建时编入固件。它能通过 BOOTSEL 物理读出，因此只在可信环境部署，并给 Key 设置最小配额。
 
 ### 代码内常量
 
@@ -433,7 +434,7 @@ python tools/build_lunar_table.py
 - **HKO 在线复核的证书问题**：农历优先使用随固件部署的 1901–2100 年 HKO 本地逐日表，离线可用；早期在线复核曾遇到中间 CA 被撤销，失败会自动降级本地表并打印 `HKO err`，显示仍以本地表为准。
 - **DNS 没有代码级超时**：天气、农历和 NTP 的连接与读写有超时，但 `getaddrinfo` 本身没有代码级超时。极端情况下后台任务可能长时间不返回；绘屏和指标主循环不受影响。NTP 的 DNS 若挂起超过 8000 ms，看门狗会复位设备并按正常启动流程重试。
 - **明文广播**：指标和控制包是局域网明文 UDP，没有认证或加密；只用于可信内网。
-- **天气拉取免 Key**：固件通过 api.ip.sb（失败回退 ipinfo.io）定位 + Open-Meteo 自主拉取天气，不持有天气密钥；但仍需联网并等待 NTP 校时以校验证书链。拉取失败时 USB `info` 的 `wx_err` 会给出 `dns`／`tcp`／`tls`／`http`／`json`／`geo` 阶段码，串口同时打印完整错误。
+- **天气数据免 Key**：固件通过腾讯位置服务（可选 Key，未配置回退 api.ip.sb / ipinfo.io）定位 + Open-Meteo 自主拉取天气；但仍需联网并等待 NTP 校时以校验证书链。IP 定位精度受运营商出口限制，通常到区县，无法保证街道级。拉取失败时 USB `info` 的 `wx_err` 会给出 `dns`／`tcp`／`tls`／`http`／`json`／`geo` 阶段码，串口同时打印完整错误。
 - **长时间稳定性待补测**：24 小时连续运行、看门狗超时复位长时间压测仍需在真实设备上确认。
 
 ## 许可证

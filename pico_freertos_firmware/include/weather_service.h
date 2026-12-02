@@ -13,7 +13,8 @@
 #include "system_state.h"
 
 /* 启动天气任务；设备联网后自主按公网 IP 定位并拉取 Open-Meteo 天气。
- * 不依赖任何 API Key。 */
+ * 天气数据不依赖 API Key；IP 定位优先使用可选的腾讯位置服务 Key，
+ * 未配置时回退免 Key 源。 */
 bool weather_service_start(void);
 
 /* 解析 IP 定位 JSON（纯函数，便于测试）。
@@ -25,6 +26,14 @@ bool weather_service_start(void);
 bool weather_service_parse_geo_json(const char* json, double* out_lat,
                                     double* out_lon, char* out_city,
                                     size_t city_size);
+
+/* 解析腾讯位置服务 IP 定位 JSON（纯函数，便于测试）。
+ *
+ * 读取 result.location.lat/lng 与 result.ad_info.city（中文）；status 必须
+ * 为 0，坐标越界或字段缺失返回 false 且不修改输出。 */
+bool weather_service_parse_tencent_geo_json(const char* json, double* out_lat,
+                                            double* out_lon, char* out_city,
+                                            size_t city_size);
 
 /* 解析 Open-Meteo 实况天气 JSON（纯函数，便于宿主测试）。
  *

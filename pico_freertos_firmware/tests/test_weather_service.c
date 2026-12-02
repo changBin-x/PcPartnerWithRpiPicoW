@@ -131,6 +131,34 @@ int main(void) {
   assert(lon > 120.16 && lon < 120.17);
   assert(strcmp(city, "Hangzhou") == 0);
 
+  /* 腾讯位置服务：中文城市 + result.location 坐标。 */
+  lat = 0.0;
+  lon = 0.0;
+  city[0] = '\0';
+  assert(weather_service_parse_tencent_geo_json(
+      "{\"status\":0,\"result\":{\"location\":{\"lat\":29.89,"
+      "\"lng\":121.79},\"ad_info\":{\"city\":\"宁波市\","
+      "\"district\":\"北仑区\"}}}",
+      &lat, &lon, city, sizeof(city)));
+  assert(lat > 29.88 && lat < 29.90);
+  assert(lon > 121.78 && lon < 121.80);
+  assert(strcmp(city, "宁波市") == 0);
+
+  /* status 非 0、缺坐标、越界都要拒绝，且不修改输出。 */
+  lat = 1.0;
+  lon = 2.0;
+  assert(!weather_service_parse_tencent_geo_json(
+      "{\"status\":311,\"message\":\"key error\"}", &lat, &lon, city,
+      sizeof(city)));
+  assert(!weather_service_parse_tencent_geo_json(
+      "{\"status\":0,\"result\":{\"ad_info\":{\"city\":\"宁波市\"}}}",
+      &lat, &lon, city, sizeof(city)));
+  assert(!weather_service_parse_tencent_geo_json(
+      "{\"status\":0,\"result\":{\"location\":{\"lat\":91,"
+      "\"lng\":121.79}}}",
+      &lat, &lon, city, sizeof(city)));
+  assert(lat == 1.0 && lon == 2.0);
+
   /* loc 缺分隔符、非数字、越界时必须拒绝，且不修改输出。 */
   lat = 1.0;
   lon = 2.0;

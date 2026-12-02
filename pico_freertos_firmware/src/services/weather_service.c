@@ -459,6 +459,56 @@ bool weather_service_parse_geo_json(const char* json, double* out_lat,
   return ok;
 }
 
+/* 解析腾讯位置服务 IP 定位 JSON（纯函数，便于测试）。
+ *
+ * 腾讯返回 result.location.lat/lng 与 result.ad_info.city（中文）。
+ * status 必须为 0；坐标越界或字段缺失一律失败。
+ * 成功时写入经纬度与城市名，失败不修改输出。 */
+bool weather_service_parse_tencent_geo_json(const char* json, double* out_lat,
+                                            double* out_lon, char* out_city,
+                                            size_t city_size) {
+  if (json == NULL || out_lat == NULL || out_lon == NULL || out_city == NULL ||
+      city_size == 0u) {
+    return false;
+  }
+  out_city[0] = '\0';
+
+  cJSON* root = cJSON_ParseWithOpts(json, NULL, 1);
+  if (root == NULL) {
+    return false;
+  }
+
+  bool ok = false;
+  const cJSON* status = cJSON_GetObjectItemCaseSensitive(root, "status");
+  const cJSON* result = cJSON_GetObjectItemCaseSensitive(root, "result");
+  if (cJSON_IsNumber(status) && status->valueint == 0 &&
+      cJSON_IsObject(result)) {
+    const cJSON* location =
+        cJSON_GetObjectItemCaseSensitive(result, "location");
+    const cJSON* lat =
+        cJSON_GetObjectItemCaseSensitive(location, "lat");
+    const cJSON* lng =
+        cJSON_GetObjectItemCaseSensitive(location, "lng");
+    if (cJSON_IsNumber(lat) && cJSON_IsNumber(lng) &&
+        lat->valuedouble >= -90.0 && lat->valuedouble <= 90.0 &&
+        lng->valuedouble >= -180.0 && lng->valuedouble <= 180.0) {
+      *out_lat = lat->valuedouble;
+      *out_lon = lng->valuedouble;
+      const cJSON* ad_info =
+          cJSON_GetObjectItemCaseSensitive(result, "ad_info");
+      const cJSON* city =
+          cJSON_GetObjectItemCaseSensitive(ad_info, "city");
+      if (cJSON_IsString(city) && city->valuestring != NULL) {
+        weather_copy_trimmed(out_city, city_size, city->valuestring);
+      }
+      ok = true;
+    }
+  }
+
+  cJSON_Delete(root);
+  return ok;
+}
+
 /* ------------------------------------------------------------------ */
 /* 设备端：raw TCP + mbedTLS                                         */
 /* ------------------------------------------------------------------ */
@@ -468,6 +518,7 @@ bool weather_service_parse_geo_json(const char* json, double* out_lat,
 #include "FreeRTOS.h"
 #include "asset_store.h"
 #include "firmware_checkin.h"
+#include "firmware_secrets.h"
 #include "lwip/dns.h"
 #include "lwip/ip_addr.h"
 #include "lwip/pbuf.h"
@@ -487,9 +538,9 @@ bool weather_service_parse_geo_json(const char* json, double* out_lat,
 /* 两步查询共用一个 mbedTLS 上下文，SNI 主机名随请求切换。 */
 #define kForecastHost "api.open-meteo.com"
 
-/* IP 定位按顺序尝试的源。api.ip.sb 的 /geoip 直接返回 latitude/longitude
- * 与 city，作为首选；ipinfo.io 只在它失败时兜底。两者的根证书都已在
- * weather_root_ca.pem 中。 */
+/* 未配置腾讯 Key 或腾讯定位失败时的免 Key 回退源。api.ip.sb 的 /geoip
+ * 直接返回 latitude/longitude 与 city；ipinfo.io 兜底。两者的根证书都在
+ * weather_root_ca.pem 中。配置腾讯 Key 后优先走腾讯，城市名为中文。 */
 typedef struct {
   const char* host;
   const char* path;
@@ -1074,7 +1125,8 @@ static bool weather_read_response(size_t* out_length) {
   return true;
 }
 
-static bool weather_send_ip_request(const WeatherGeoProvider* provider) {
+/* 构造并发送一次 IP 定位 GET；host 与 path 由调用方给出。 */
+static bool weather_send_geo_request(const char* host, const char* path) {
   int length =
       snprintf(s_request, sizeof(s_request),
                "GET %s HTTP/1.1\r\n"
@@ -1084,7 +1136,7 @@ static bool weather_send_ip_request(const WeatherGeoProvider* provider) {
                "Accept-Encoding: identity\r\n"
                "Connection: close\r\n"
                "\r\n",
-               provider->path, provider->host);
+               path, host);
   if (length <= 0 || (size_t)length >= sizeof(s_request)) {
     weather_log_error("构造IP定位请求", -1);
     return false;
@@ -1103,42 +1155,45 @@ static bool weather_send_ip_request(const WeatherGeoProvider* provider) {
   return true;
 }
 
-static bool weather_fetch_geo_provider(const WeatherGeoProvider* provider) {
+/* 与定位主机完成 TCP + TLS + HTTP，返回响应体指针（位于 s_response）。
+ * 连接、握手、请求、读取的失败分支统一在这里关闭 TCP。 */
+static char* weather_geo_fetch_body(const char* host, const char* path,
+                                    size_t* out_length) {
   int error = mbedtls_ssl_session_reset(&s_ssl);
   if (error != 0) {
     weather_log_error("重置 IP 定位 TLS 会话", error);
-    return false;
+    return NULL;
   }
-  s_request_host = provider->host;
+  s_request_host = host;
   error = mbedtls_ssl_set_hostname(&s_ssl, s_request_host);
   if (error != 0) {
     weather_log_error("设置定位 TLS 主机名", error);
-    return false;
+    return NULL;
   }
   mbedtls_ssl_set_bio(&s_ssl, &s_conn, weather_tls_send, NULL,
                       weather_tls_recv);
 
   if (!weather_tcp_open(kWeatherGeoConnectTimeoutMs)) {
-    return false;
+    return NULL;
   }
 
   error = mbedtls_ssl_handshake(&s_ssl);
   if (error != 0) {
     weather_log_error("IP 定位 TLS 握手", error);
     weather_tcp_close();
-    return false;
+    return NULL;
   }
   FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
 
-  if (!weather_send_ip_request(provider)) {
+  if (!weather_send_geo_request(host, path)) {
     weather_tcp_close();
-    return false;
+    return NULL;
   }
 
   size_t length = 0;
   if (!weather_read_response(&length)) {
     weather_tcp_close();
-    return false;
+    return NULL;
   }
   weather_tcp_close();
   FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
@@ -1146,9 +1201,20 @@ static bool weather_fetch_geo_provider(const WeatherGeoProvider* provider) {
   size_t body_length = 0;
   char* body = (char*)weather_service_http_body(s_response, length, &body_length);
   if (body == NULL || body_length == 0) {
-    return false;
+    return NULL;
   }
   body[body_length] = '\0';
+  if (out_length != NULL) {
+    *out_length = body_length;
+  }
+  return body;
+}
+
+static bool weather_fetch_geo_provider(const WeatherGeoProvider* provider) {
+  char* body = weather_geo_fetch_body(provider->host, provider->path, NULL);
+  if (body == NULL) {
+    return false;
+  }
 
   char city[32] = {0};
   if (!weather_service_parse_geo_json(body, &s_latitude, &s_longitude, city,
@@ -1167,8 +1233,56 @@ static bool weather_fetch_geo_provider(const WeatherGeoProvider* provider) {
   return true;
 }
 
-/* 依次尝试定位源；任一成功即返回。 */
+/* 显示层只显示城市名；腾讯返回“宁波市”时去掉“市”后缀。 */
+static void weather_trim_city_suffix(char* city) {
+  const size_t length = strlen(city);
+  if (length >= 3 && strcmp(city + length - 3, "市") == 0) {
+    city[length - 3] = '\0';
+  }
+}
+
+/* 腾讯位置服务 IP 定位：中文省市区 + 区县中心坐标。Key 为空时调用方跳过。 */
+static bool weather_fetch_tencent_location(void) {
+  char path[160];
+  const int written =
+      snprintf(path, sizeof(path), "/ws/location/v1/ip?key=%s",
+               kFirmwareTencentMapKey);
+  if (written <= 0 || (size_t)written >= sizeof(path)) {
+    weather_log_error("构造腾讯定位请求", -1);
+    return false;
+  }
+
+  char* body = weather_geo_fetch_body("apis.map.qq.com", path, NULL);
+  if (body == NULL) {
+    return false;
+  }
+
+  char city[32] = {0};
+  if (!weather_service_parse_tencent_geo_json(
+          body, &s_latitude, &s_longitude, city, sizeof(city))) {
+    return false;
+  }
+  if (city[0] != '\0') {
+    weather_trim_city_suffix(city);
+    snprintf(s_dynamic_city, sizeof(s_dynamic_city), "%s", city);
+  } else if (strcmp(s_dynamic_city, "北京") == 0) {
+    snprintf(s_dynamic_city, sizeof(s_dynamic_city), "本地");
+  }
+  printf("IP 定位成功（腾讯位置服务）：%.4f, %.4f，城市 %s\n", s_latitude,
+         s_longitude, s_dynamic_city);
+  return true;
+}
+
+/* 优先腾讯位置服务（配置 Key 时），失败再回退免 Key 源。 */
 static bool weather_fetch_ip_location(void) {
+  if (kFirmwareTencentMapKey[0] != '\0') {
+    FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
+    if (weather_fetch_tencent_location()) {
+      return true;
+    }
+    printf("腾讯位置服务定位失败，回退免 Key 源。\n");
+  }
+
   for (size_t i = 0; i < sizeof(kGeoProviders) / sizeof(kGeoProviders[0]);
        ++i) {
     FIRMWARE_CHECK_IN(kSupervisorSlotWeather);

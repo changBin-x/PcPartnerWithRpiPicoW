@@ -22,7 +22,7 @@ import ssl
 import sys
 from pathlib import Path
 
-DEFAULT_HOSTS = ("api.open-meteo.com", "api.ip.sb", "ipinfo.io")
+DEFAULT_HOSTS = ("api.open-meteo.com", "api.ip.sb", "ipinfo.io", "apis.map.qq.com")
 CA_PATH = (
     Path(__file__).resolve().parents[1]
     / "pico_freertos_firmware"
