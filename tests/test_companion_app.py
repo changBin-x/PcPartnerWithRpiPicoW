@@ -229,6 +229,73 @@ class _FakeWeatherService:
         return self._last_error
 
 
+class _FakeFirmware:
+    """可控制进度的固件信息与刷机替身。
+
+    后台 worker 会真实运行在独立线程中，因此用 ``release`` 事件把任务
+    悬停在中间阶段，主线程可据此断言 ``running``、``busy`` 与轮询行为。
+    """
+
+    def __init__(self) -> None:
+        """初始化默认成功结果与同步事件。"""
+        self.info_calls: list[str | None] = []
+        self.flash_calls: list[tuple[str, str | None]] = []
+        self.info_result: dict = {
+            "ok": True,
+            "port": "COM7",
+            "fw": "1.5.0",
+            "cmdset": 2,
+            "supports_bootsel": True,
+            "mac": "AABBCCDDEEFF",
+            "wifi": True,
+            "wx": True,
+            "wx_err": "",
+        }
+        self.flash_result: dict = {
+            "ok": True,
+            "uf2": "/tmp/pico_status_screen.uf2",
+            "old_info": dict(self.info_result),
+            "new_info": {
+                "ok": True,
+                "port": "COM7",
+                "fw": "1.6.0",
+                "cmdset": 2,
+                "supports_bootsel": True,
+                "mac": "AABBCCDDEEFF",
+                "wifi": True,
+                "wx": True,
+                "wx_err": "",
+            },
+            "message": "升级完成：1.6.0 已运行",
+        }
+        self.flash_error: Exception | None = None
+        self.default_path = "/tmp/build/pico_status_screen.uf2"
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def info(self, port: str | None = None) -> dict:
+        """记录端口并返回预设 info。"""
+        self.info_calls.append(port)
+        return dict(self.info_result)
+
+    def flash(self, uf2_path, port=None, on_progress=None) -> dict:
+        """记录刷机参数，悬停直到测试放行，再返回预设结果。"""
+        self.flash_calls.append((uf2_path, port))
+        self.started.set()
+        if on_progress is not None:
+            on_progress("bootsel", 25, "正在请求设备进入 BOOTSEL…")
+        self.release.wait(timeout=3.0)
+        if self.flash_error is not None:
+            raise self.flash_error
+        if on_progress is not None:
+            on_progress("done", 100, "升级完成")
+        return dict(self.flash_result)
+
+    def default(self) -> str:
+        """返回预设的默认 UF2 路径。"""
+        return self.default_path
+
+
 class CompanionAppTests(unittest.TestCase):
     """验证双进程守护、IPC 桥接、输入校验与托盘生命周期。"""
 
@@ -269,6 +336,48 @@ class CompanionAppTests(unittest.TestCase):
         """用守护进程真实端口与 Token 创建 IPC 客户端和 Web UI 桥。"""
         client = IpcClient(daemon.port, daemon.token)
         return companion_app.WebUiBridge(client)
+
+    def _make_firmware_daemon(
+        self, firmware: _FakeFirmware
+    ) -> companion_app.CompanionDaemon:
+        """构造注入了假固件函数的守护进程，并启动真实 IPC。
+
+        Args:
+            firmware: 固件信息与刷机替身。
+
+        Returns:
+            已启动并注册清理动作的 :class:`CompanionDaemon`。
+        """
+        daemon = companion_app.CompanionDaemon(
+            settings_path=self.settings_path,
+            device=self.device,
+            metrics=self.metrics,
+            weather_service=self.weather,
+            firmware_info_fn=firmware.info,
+            firmware_flash_fn=firmware.flash,
+            firmware_default_fn=firmware.default,
+        )
+        daemon.start()
+        self.addCleanup(daemon.stop)
+        return daemon
+
+    @staticmethod
+    def _wait_until(predicate, timeout: float = 2.0) -> bool:
+        """轮询等待条件成立。
+
+        Args:
+            predicate: 无参判断函数。
+            timeout: 最长等待秒数。
+
+        Returns:
+            超时前条件成立返回 ``True``，否则返回 ``False``。
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return False
 
     def test_daemon_ipc_and_webui_bridge_end_to_end(self) -> None:
         """守护进程经受真实 IPC 完成状态、设置、主题、暂停与天气往返。"""
@@ -743,6 +852,212 @@ class CompanionAppTests(unittest.TestCase):
             daemon.watch_loop()
         # probe() 仅首次让 online 从 False 跃迁为 True，后续轮询保持在线不再重建图标。
         fake_tray.set_online.assert_called_once_with(True)
+
+    def test_firmware_routes_and_bridge_surface(self) -> None:
+        """固件路由的方法白名单与桥接方法名必须完整。"""
+        self.assertEqual(
+            companion_app._DAEMON_ROUTES["/api/firmware/usb_info"],
+            frozenset(("POST",)),
+        )
+        self.assertEqual(
+            companion_app._DAEMON_ROUTES["/api/firmware/flash"],
+            frozenset(("POST",)),
+        )
+        self.assertEqual(
+            companion_app._DAEMON_ROUTES["/api/firmware/status"],
+            frozenset(("GET",)),
+        )
+        for name in (
+            "usb_firmware_info",
+            "flash_firmware",
+            "get_firmware_status",
+            "pick_firmware_file",
+        ):
+            with self.subTest(name=name):
+                self.assertTrue(
+                    callable(
+                        getattr(companion_app.WebUiBridge, name, None)
+                    )
+                )
+
+    def test_usb_firmware_info_bridge_returns_default_path_and_errors(self) -> None:
+        """检测接口返回结构化 info 与默认 UF2，失败时折叠为可读错误。"""
+        firmware = _FakeFirmware()
+        daemon = self._make_firmware_daemon(firmware)
+        bridge = self._make_bridge(daemon)
+
+        result = bridge.usb_firmware_info("COM7")
+        self.assertIs(result["ok"], True)
+        self.assertEqual(result["default_uf2"], firmware.default_path)
+        self.assertEqual(result["info"]["cmdset"], 2)
+        self.assertIs(result["info"]["supports_bootsel"], True)
+        self.assertEqual(firmware.info_calls, ["COM7"])
+
+        bridge.usb_firmware_info("")
+        self.assertEqual(firmware.info_calls[-1], None)
+
+        firmware.info_result = {
+            "ok": False,
+            "error": "没有检测到 Pico W USB 串口",
+        }
+        failed = bridge.usb_firmware_info("")
+        self.assertIs(failed["ok"], False)
+        self.assertIn("没有检测到", failed["error"])
+        self.assertEqual(failed["default_uf2"], firmware.default_path)
+
+    def test_firmware_flash_runs_in_background_and_rejects_duplicate(self) -> None:
+        """刷机请求立即返回；运行期间第二次请求返回 busy，状态可轮询到完成。"""
+        firmware = _FakeFirmware()
+        self.addCleanup(firmware.release.set)
+        daemon = self._make_firmware_daemon(firmware)
+        bridge = self._make_bridge(daemon)
+
+        started_at = time.monotonic()
+        result = bridge.flash_firmware("/tmp/fw.uf2", "COM7")
+        elapsed = time.monotonic() - started_at
+
+        self.assertIs(result["ok"], True)
+        self.assertIs(result["running"], True)
+        self.assertLess(elapsed, 1.0, "刷机请求不得同步等待设备")
+        self.assertTrue(firmware.started.wait(2.0))
+        self.assertTrue(
+            self._wait_until(
+                lambda: bridge.get_firmware_status()["phase"] == "bootsel"
+            )
+        )
+
+        busy = bridge.flash_firmware("/tmp/fw.uf2", "COM7")
+        self.assertEqual(busy["err"], "busy")
+        self.assertIs(busy["ok"], False)
+        self.assertEqual(len(firmware.flash_calls), 1)
+
+        status = bridge.get_firmware_status()
+        self.assertIs(status["running"], True)
+        self.assertGreaterEqual(status["progress"], 25)
+
+        firmware.release.set()
+        self.assertTrue(
+            self._wait_until(
+                lambda: bridge.get_firmware_status()["running"] is False
+            )
+        )
+        final = bridge.get_firmware_status()
+        self.assertEqual(final["phase"], "done")
+        self.assertEqual(final["progress"], 100)
+        self.assertEqual(final["old_info"]["fw"], "1.5.0")
+        self.assertEqual(final["new_info"]["fw"], "1.6.0")
+        self.assertIsNone(final["error"])
+        self.assertEqual(firmware.flash_calls, [("/tmp/fw.uf2", "COM7")])
+
+    def test_firmware_flash_reports_worker_error_and_allows_retry(self) -> None:
+        """后台异常必须恢复 running=False 并保留可读错误，之后可再次启动。"""
+        firmware = _FakeFirmware()
+        firmware.flash_error = RuntimeError(
+            "当前固件不支持免按键升级（cmdset 低于 2）"
+        )
+        self.addCleanup(firmware.release.set)
+        daemon = self._make_firmware_daemon(firmware)
+        bridge = self._make_bridge(daemon)
+
+        self.assertIs(bridge.flash_firmware("/tmp/fw.uf2", "")["ok"], True)
+        self.assertTrue(firmware.started.wait(2.0))
+        firmware.release.set()
+        self.assertTrue(
+            self._wait_until(
+                lambda: bridge.get_firmware_status()["running"] is False
+            )
+        )
+
+        failed = bridge.get_firmware_status()
+        self.assertEqual(failed["phase"], "error")
+        self.assertIn("不支持", failed["error"])
+        self.assertEqual(failed["message"], "升级失败")
+
+        firmware.flash_error = None
+        firmware.started.clear()
+        firmware.release.clear()
+        self.assertIs(bridge.flash_firmware("/tmp/fw.uf2", "")["ok"], True)
+        self.assertTrue(firmware.started.wait(2.0))
+        firmware.release.set()
+        self.assertTrue(
+            self._wait_until(
+                lambda: bridge.get_firmware_status()["running"] is False
+            )
+        )
+        self.assertEqual(bridge.get_firmware_status()["phase"], "done")
+
+    def test_firmware_flash_validates_path_and_uses_default(self) -> None:
+        """空路径回退到默认构建产物；默认也不存在时返回 uf2_missing。"""
+        firmware = _FakeFirmware()
+        self.addCleanup(firmware.release.set)
+        daemon = self._make_firmware_daemon(firmware)
+        bridge = self._make_bridge(daemon)
+
+        result = bridge.flash_firmware("", "")
+        self.assertIs(result["ok"], True)
+        self.assertTrue(firmware.started.wait(2.0))
+        self.assertEqual(firmware.flash_calls[0][0], firmware.default_path)
+        firmware.release.set()
+        self.assertTrue(
+            self._wait_until(
+                lambda: bridge.get_firmware_status()["running"] is False
+            )
+        )
+
+        firmware.default_path = ""
+        missing = bridge.flash_firmware("", "")
+        self.assertEqual(missing["err"], "uf2_missing")
+        self.assertIs(missing["ok"], False)
+
+        bad_type = bridge.flash_firmware(123, "")
+        self.assertEqual(bad_type["err"], "bad_type")
+        bad_port = bridge.flash_firmware("/tmp/fw.uf2", 5)
+        self.assertEqual(bad_port["err"], "bad_type")
+
+    def test_pick_firmware_file_uses_webview_dialog(self) -> None:
+        """pywebview 可用时弹出文件对话框并返回所选路径。"""
+        window = Mock()
+        window.create_file_dialog.return_value = ["/tmp/fw.uf2"]
+        fake_webview = SimpleNamespace(windows=[window], OPEN_DIALOG=10)
+
+        with patch.object(companion_app, "webview", fake_webview):
+            result = companion_app.WebUiBridge(Mock()).pick_firmware_file()
+
+        self.assertEqual(result, {"ok": True, "path": "/tmp/fw.uf2"})
+        args, kwargs = window.create_file_dialog.call_args
+        self.assertEqual(args[0], 10)
+        self.assertIs(kwargs["allow_multiple"], False)
+        self.assertIn("*.uf2", kwargs["file_types"][0])
+
+    def test_pick_firmware_file_reports_unsupported_environment(self) -> None:
+        """没有 pywebview 或窗口时返回 unsupported，便于浏览器模式提示。"""
+        with patch.object(companion_app, "webview", None):
+            self.assertEqual(
+                companion_app.WebUiBridge(Mock()).pick_firmware_file(),
+                {"ok": False, "unsupported": True},
+            )
+
+        with patch.object(
+            companion_app,
+            "webview",
+            SimpleNamespace(windows=[], OPEN_DIALOG=10),
+        ):
+            self.assertEqual(
+                companion_app.WebUiBridge(Mock()).pick_firmware_file(),
+                {"ok": False, "unsupported": True},
+            )
+
+        window = Mock()
+        window.create_file_dialog.return_value = None
+        with patch.object(
+            companion_app,
+            "webview",
+            SimpleNamespace(windows=[window], OPEN_DIALOG=10),
+        ):
+            self.assertEqual(
+                companion_app.WebUiBridge(Mock()).pick_firmware_file(),
+                {"ok": True, "path": ""},
+            )
 
 
 if __name__ == "__main__":

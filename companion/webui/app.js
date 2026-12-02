@@ -118,6 +118,12 @@ const wizard = {
 /** 防止 1 秒轮询在慢请求上堆积。 */
 let refreshing = false;
 
+/** USB 固件升级的瞬时状态（不参与全局状态快照）。 */
+const firmware = {
+  info: null,
+  polling: false
+};
+
 /**
  * 按 ID 取元素。
  *
@@ -1252,6 +1258,304 @@ async function probeDevice() {
     await refreshState();
   } catch (error) {
     toast("探测失败，后台无响应", "err", 3600);
+  }
+}
+
+/**
+ * 把 USB 固件信息渲染到「我的屏幕」卡片。
+ *
+ * 所有字段都通过 textContent 写入，设备/MAC/错误文本不会被当作 HTML。
+ *
+ * @param {object|null} info 后端返回的结构化设备信息。
+ */
+function renderFirmwareInfo(info) {
+  const portEl = $("fwPort");
+  const versionEl = $("fwVersion");
+  const cmdsetEl = $("fwCmdset");
+  const supportEl = $("fwSupport");
+  const subEl = $("fwSub");
+  const hasInfo = !!(info && info.ok);
+  if (portEl) {
+    portEl.textContent = hasInfo ? String(info.port || "未检测") : "未检测";
+  }
+  if (versionEl) {
+    versionEl.textContent = hasInfo ? String(info.fw || "未知") : "--";
+  }
+  if (cmdsetEl) {
+    cmdsetEl.textContent = hasInfo ? String(info.cmdset) : "--";
+  }
+  if (supportEl) {
+    const supported = hasInfo && !!info.supports_bootsel;
+    supportEl.textContent = hasInfo ? (supported ? "支持（cmdset ≥ 2）" : "不支持，首次需开壳烧录") : "--";
+    supportEl.className = "v " + (supported ? "g" : hasInfo ? "r" : "");
+  }
+  if (subEl) {
+    subEl.textContent = hasInfo && info.port ? "已连接 " + String(info.port) : "免拆壳 · bootsel";
+  }
+}
+
+/**
+ * 更新固件卡片底部的状态文案。
+ *
+ * 动态文本一律写入 textContent，不经过 innerHTML，因此无需额外转义，
+ * 安全强度等价于 `escHtml`。
+ *
+ * @param {string} message 文案。
+ * @param {string} kind 样式：空串 / ok / err。
+ */
+function setFirmwareMessage(message, kind) {
+  const element = $("fwMsg");
+  if (!element) {
+    return;
+  }
+  element.textContent = String(message || "");
+  element.className = "formmsg" + (kind ? " " + kind : "");
+}
+
+/**
+ * 更新固件升级进度条与阶段文案。
+ *
+ * @param {string} phase 阶段名。
+ * @param {number} progress 0~100 的百分比。
+ * @param {string} message 可读说明。
+ */
+function setFirmwareProgress(phase, progress, message) {
+  const wrap = $("fwProgressWrap");
+  const bar = $("fwBar");
+  const label = $("fwPhase");
+  const percent = Math.max(0, Math.min(100, Number(progress) || 0));
+  if (wrap) {
+    wrap.hidden = false;
+  }
+  if (bar) {
+    bar.style.width = percent + "%";
+  }
+  if (label) {
+    label.textContent = String(message || phase || "");
+  }
+}
+
+/**
+ * 把后端刷机状态映射到卡片控件。
+ *
+ * @param {object|null} payload `/api/firmware/status` 的返回值。
+ */
+function renderFirmwareStatus(payload) {
+  if (!payload || typeof payload !== "object") {
+    return;
+  }
+  const pathInput = $("fwPath");
+  if (pathInput && !pathInput.value && payload.default_uf2) {
+    pathInput.value = String(payload.default_uf2);
+  }
+  if (payload.old_info) {
+    renderFirmwareInfo(payload.old_info);
+  }
+  if (payload.new_info) {
+    renderFirmwareInfo(payload.new_info);
+  }
+  const running = !!payload.running;
+  if (running) {
+    setFirmwareProgress(payload.phase, payload.progress, payload.message);
+    setFirmwareMessage("", "");
+  } else if (payload.phase === "error") {
+    setFirmwareProgress("error", payload.progress, payload.message || "升级失败");
+    setFirmwareMessage(payload.error || "升级失败", "err");
+  } else if (payload.phase === "done") {
+    setFirmwareProgress("done", 100, payload.message || "升级完成");
+    setFirmwareMessage(payload.message || "升级完成", "ok");
+  }
+  ["btnFwDetect", "btnFwPick", "btnFwFlash"].forEach((id) => {
+    const button = $(id);
+    if (button) {
+      button.disabled = running;
+    }
+  });
+}
+
+/**
+ * 轮询刷机状态，直到后台任务结束。
+ */
+async function pollFirmwareStatus() {
+  if (!hasApi()) {
+    firmware.polling = false;
+    return;
+  }
+  try {
+    const result = await api().get_firmware_status();
+    if (!resultOk(result)) {
+      firmware.polling = false;
+      return;
+    }
+    renderFirmwareStatus(result);
+    if (result.running) {
+      window.setTimeout(pollFirmwareStatus, 700);
+      return;
+    }
+    firmware.polling = false;
+    if (result.phase === "done") {
+      toast(result.message || "固件升级完成", "ok", 4200);
+      refreshState();
+    } else if (result.phase === "error") {
+      toast("固件升级失败：" + String(result.error || result.message || "未知错误"), "err", 6000);
+    }
+  } catch (error) {
+    firmware.polling = false;
+    toast("读取刷机进度失败，请重新检测设备", "err", 5000);
+  }
+}
+
+/**
+ * 启动状态轮询（幂等）。
+ */
+function startFirmwarePolling() {
+  if (firmware.polling) {
+    return;
+  }
+  firmware.polling = true;
+  pollFirmwareStatus();
+}
+
+/**
+ * 读取一次刷机状态；页面启动时用于恢复后台任务的进度显示。
+ */
+async function loadFirmwareStatus() {
+  if (!hasApi()) {
+    return;
+  }
+  try {
+    const result = await api().get_firmware_status();
+    if (!resultOk(result)) {
+      return;
+    }
+    renderFirmwareStatus(result);
+    if (result.running) {
+      startFirmwarePolling();
+    }
+  } catch (error) {
+    // 状态接口失败不阻塞主轮询，用户重新检测时会再次尝试。
+  }
+}
+
+/**
+ * 检测 USB 设备并读取当前固件信息。
+ *
+ * @param {HTMLElement|null} button 触发按钮，用于临时禁用。
+ */
+async function detectUsbFirmware(button) {
+  if (!hasApi()) {
+    toast("后台服务尚未就绪", "err");
+    return;
+  }
+  if (button) {
+    button.disabled = true;
+  }
+  setFirmwareMessage("正在检测 USB 设备…", "");
+  try {
+    const result = await api().usb_firmware_info("");
+    if (!resultOk(result)) {
+      firmware.info = null;
+      renderFirmwareInfo(null);
+      setFirmwareMessage("未检测到可用的 Pico W：" + errText(result), "err");
+      toast("未检测到 Pico W USB 设备", "err", 4000);
+      return;
+    }
+    firmware.info = result.info || null;
+    renderFirmwareInfo(firmware.info);
+    const pathInput = $("fwPath");
+    if (pathInput && !pathInput.value && result.default_uf2) {
+      pathInput.value = String(result.default_uf2);
+    }
+    const supported = !!(firmware.info && firmware.info.supports_bootsel);
+    setFirmwareMessage(
+      supported
+        ? "设备支持免拆壳升级"
+        : "当前固件较旧：首次升级仍需拆后盖按住 BOOTSEL",
+      supported ? "ok" : "err"
+    );
+  } catch (error) {
+    setFirmwareMessage("检测失败：" + String(error && error.message ? error.message : error), "err");
+  } finally {
+    if (button) {
+      button.disabled = false;
+    }
+  }
+}
+
+/**
+ * 打开本地文件选择器挑选 .uf2；浏览器模式给出粘贴路径提示。
+ */
+async function pickFirmwareFile() {
+  if (!hasApi()) {
+    toast("后台服务尚未就绪", "err");
+    return;
+  }
+  try {
+    const result = await api().pick_firmware_file();
+    if (result && result.unsupported) {
+      toast("浏览器模式无法打开文件选择器，请直接粘贴本地 .uf2 路径", "info", 5200);
+      return;
+    }
+    if (!resultOk(result)) {
+      toast("选择文件失败：" + errText(result), "err", 4200);
+      return;
+    }
+    if (result.path) {
+      const pathInput = $("fwPath");
+      if (pathInput) {
+        pathInput.value = String(result.path);
+      }
+      setFirmwareMessage("已选择：" + String(result.path), "ok");
+    }
+  } catch (error) {
+    toast("选择文件失败", "err", 4200);
+  }
+}
+
+/**
+ * 启动一键 USB 升级，并立即转入状态轮询。
+ *
+ * @param {HTMLElement|null} button 触发按钮。
+ */
+async function flashFirmware(button) {
+  if (!hasApi()) {
+    toast("后台服务尚未就绪", "err");
+    return;
+  }
+  const pathInput = $("fwPath");
+  const path = pathInput ? String(pathInput.value || "").trim() : "";
+  if (!path) {
+    setFirmwareMessage("请先选择或粘贴 .uf2 文件路径", "err");
+    return;
+  }
+  const port = firmware.info && firmware.info.port ? String(firmware.info.port) : "";
+  if (button) {
+    button.disabled = true;
+  }
+  setFirmwareMessage("正在启动升级任务…", "");
+  setFirmwareProgress("starting", 0, "正在启动刷机任务…");
+  try {
+    const result = await api().flash_firmware(path, port);
+    if (!resultOk(result)) {
+      if (result && result.err === "busy") {
+        startFirmwarePolling();
+        toast("已有刷机任务在进行，正在跟踪进度", "info", 4200);
+        return;
+      }
+      if (button) {
+        button.disabled = false;
+      }
+      const message = errText(result);
+      setFirmwareMessage("无法启动升级：" + message, "err");
+      toast("无法启动升级：" + message, "err", 5000);
+      return;
+    }
+    startFirmwarePolling();
+  } catch (error) {
+    if (button) {
+      button.disabled = false;
+    }
+    setFirmwareMessage("启动升级失败：" + String(error && error.message ? error.message : error), "err");
   }
 }
 
@@ -3122,6 +3426,18 @@ function bindStaticEvents() {
   if (rewifiButton) {
     rewifiButton.addEventListener("click", () => openWizard(1));
   }
+  const firmwareDetect = $("btnFwDetect");
+  if (firmwareDetect) {
+    firmwareDetect.addEventListener("click", () => detectUsbFirmware(firmwareDetect));
+  }
+  const firmwarePick = $("btnFwPick");
+  if (firmwarePick) {
+    firmwarePick.addEventListener("click", pickFirmwareFile);
+  }
+  const firmwareFlash = $("btnFwFlash");
+  if (firmwareFlash) {
+    firmwareFlash.addEventListener("click", () => flashFirmware(firmwareFlash));
+  }
   const weatherButton = $("btnTestWeather");
   if (weatherButton) {
     weatherButton.addEventListener("click", () => testWeather(weatherButton));
@@ -3285,6 +3601,7 @@ function waitForBridge() {
   if (hasApi()) {
     refreshState();
     loadCities();
+    loadFirmwareStatus();
     return;
   }
   let attempts = 0;
@@ -3295,6 +3612,7 @@ function waitForBridge() {
       refreshState();
       loadCities();
       loadUsbPorts();
+      loadFirmwareStatus();
     } else if (attempts >= 40) {
       clearInterval(timer);
       setBridgeOffline("未检测到桌面桥接：请通过「电脑桌面伴侣」启动界面");

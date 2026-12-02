@@ -146,6 +146,31 @@
                   </div>
                 </div>
               </div>
+
+              <div class="card" id="fwCard">
+                <h3 class="ct">USB 固件升级<span class="sub" id="fwSub">免拆壳 · bootsel</span></h3>
+                <div class="kv"><span class="k">USB 串口</span><span class="v" id="fwPort">未检测</span></div>
+                <div class="kv"><span class="k">当前固件</span><span class="v" id="fwVersion">--</span></div>
+                <div class="kv"><span class="k">指令集</span><span class="v" id="fwCmdset">--</span></div>
+                <div class="kv"><span class="k">免拆壳升级</span><span class="v" id="fwSupport">--</span></div>
+                <div class="stack" style="margin-top:12px">
+                  <button class="btn ghost sm" type="button" id="btnFwDetect">检测 USB 设备</button>
+                </div>
+                <div class="srow" style="margin-top:6px">
+                  <div class="sl">固件文件<div class="sd">只接受 512 字节分块的 .uf2；默认填入本地构建产物</div></div>
+                  <div class="sright"><button class="btn ghost sm" type="button" id="btnFwPick">选择文件</button></div>
+                </div>
+                <input class="inp" id="fwPath" type="text" placeholder="例如 D:\build\pico_status_screen.uf2" style="width:100%;margin-top:8px">
+                <div class="stack" style="margin-top:12px">
+                  <button class="btn primary" type="button" id="btnFwFlash">一键 USB 升级</button>
+                </div>
+                <div class="fwprogress" id="fwProgressWrap" hidden>
+                  <div class="fwbar"><span id="fwBar" style="width:0%"></span></div>
+                  <div class="hintline" id="fwPhase">等待开始…</div>
+                </div>
+                <div class="formmsg" id="fwMsg"></div>
+                <p class="hintline" style="margin-top:8px">升级期间设备会重启一次，屏幕短暂黑屏属正常现象；完成后自动回读新固件版本。</p>
+              </div>
             </div>
           </div>
         </section>

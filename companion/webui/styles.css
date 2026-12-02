@@ -627,6 +627,32 @@ select.sel.err {
   color: var(--green);
 }
 
+/* ============ USB 固件升级进度 ============ */
+
+.fwprogress {
+  margin-top: 12px;
+}
+
+.fwbar {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.fwbar span {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: linear-gradient(90deg, var(--cyan), #7dd3fc);
+  transition: width 0.25s ease;
+}
+
+.fwprogress .hintline {
+  margin-top: 8px;
+}
+
 /* ============ 设备屏预览 ============ */
 
 .device-shell {

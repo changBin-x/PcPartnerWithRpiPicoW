@@ -19,19 +19,24 @@
 远程恢复出厂能力；Wi-Fi 凭据仅在用户主动调用 USB 或 SoftAP 通道时下发。
 """
 
+import glob
 import ipaddress
 import json
 import locale
 import math
 import os
+import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable, Optional
 from xml.sax.saxutils import escape
+
+from .city_db import resource_path
 
 if TYPE_CHECKING:  # 仅用于类型标注，避免运行时强依赖天气模块。
     from .weather import WeatherSnapshot
@@ -61,6 +66,17 @@ _MAX_DATAGRAM_BYTES = 512
 _SOFTAP_DEVICE_IP = "192.168.4.1"
 # USB CDC 串口参数：Pico 固件使用默认 115200 波特率。
 _SERIAL_BAUDRATE = 115200
+# UF2 文件按 512 字节分块；首个 4 字节固定为魔法 "UF2\n"（0x0A324655）。
+UF2_MAGIC = b"UF2\n"
+UF2_BLOCK_SIZE = 512
+# RPI-RP2 磁盘根目录必须包含该标识文件。
+UF2_INFO_FILENAME = "INFO_UF2.TXT"
+# 免按键进入 BOOTSEL 所需的最小 USB 指令集版本（固件 1.5.0 起为 2）。
+MIN_BOOTSEL_CMDSET = 2
+# 默认构建产物相对资源根目录的路径；文件不存在时界面只提示手动选择。
+DEFAULT_UF2_RELATIVE_PATH = (
+    "pico_freertos_firmware/build/pico_status_screen.uf2"
+)
 # netsh 单次调用超时（秒），防止网络状态异常时向导无限等待。
 _NETSH_TIMEOUT_SECONDS = 8.0
 # 没有可用广播地址时的兜底：受限广播，同链路设备仍能收到。
@@ -70,6 +86,8 @@ _FALLBACK_BROADCAST_IP = "255.255.255.255"
 SocketFactory = Callable[[], socket.socket]
 Clock = Callable[[], float]
 NetshRunner = Callable[[list[str]], subprocess.CompletedProcess]
+# 刷机进度回调：阶段名、0~100 的百分比与一句可直接展示的中文说明。
+ProgressCallback = Callable[[str, int, str], None]
 
 
 @dataclass(frozen=True)
@@ -179,6 +197,153 @@ def _default_comports() -> Any:
     from serial.tools import list_ports
 
     return list_ports.comports()
+
+
+def validate_uf2_file(uf2_path: str) -> str:
+    """在系统边界一次性校验待烧录的 UF2 文件。
+
+    校验项：路径非空、存在且为普通文件、后缀为 ``.uf2``、大小为正且是
+    512 字节的整数倍、前 4 字节等于 UF2 魔法 ``b"UF2\\n"``。只读取文件头
+    4 字节，不会把 1~2 MB 的固件整体读入内存。
+
+    Args:
+        uf2_path: 用户输入的文件路径（字符串或 ``os.PathLike``），可能带首尾空白。
+
+    Returns:
+        校验通过后的绝对路径，可直接交给后续拷贝流程。
+
+    Raises:
+        ValueError: 任一项校验失败，消息为可直接展示的中文原因。
+    """
+    if isinstance(uf2_path, os.PathLike):
+        uf2_path = os.fspath(uf2_path)
+    if not isinstance(uf2_path, str) or not uf2_path.strip():
+        raise ValueError("UF2 文件路径不能为空")
+    path = os.path.abspath(uf2_path.strip())
+    if not os.path.exists(path):
+        raise ValueError(f"找不到 UF2 文件：{path}")
+    if not os.path.isfile(path):
+        raise ValueError(f"UF2 路径不是文件：{path}")
+    if os.path.splitext(path)[1].lower() != ".uf2":
+        raise ValueError("固件文件后缀必须是 .uf2")
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        raise ValueError(f"无法读取 UF2 文件大小：{exc}") from exc
+    if size <= 0:
+        raise ValueError("UF2 文件为空")
+    if size % UF2_BLOCK_SIZE != 0:
+        raise ValueError(
+            f"UF2 文件大小必须是 {UF2_BLOCK_SIZE} 字节的整数倍"
+            f"（当前 {size} 字节）"
+        )
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(len(UF2_MAGIC))
+    except OSError as exc:
+        raise ValueError(f"无法读取 UF2 文件：{exc}") from exc
+    if header != UF2_MAGIC:
+        raise ValueError("不是合法的 UF2 文件（缺少 UF2 文件头）")
+    return path
+
+
+def default_uf2_path() -> Optional[str]:
+    """探测本地构建产物中的默认 UF2 固件路径。
+
+    只对固定候选路径做一次 ``os.path.isfile`` 检查，不列目录、不窥探
+    ``build/`` 内部；文件不存在时返回 ``None``，由界面提示用户手动选择。
+
+    Returns:
+        默认 UF2 的绝对路径字符串；本地尚未构建固件时返回 ``None``。
+    """
+    candidate = resource_path(DEFAULT_UF2_RELATIVE_PATH)
+    if os.path.isfile(candidate):
+        return str(candidate)
+    return None
+
+
+def _default_uf2_roots() -> list[str]:
+    """返回当前系统可能挂载 UF2 磁盘的根目录候选。
+
+    Windows 枚举全部逻辑盘符；macOS 使用 ``/Volumes/*``；Linux 覆盖
+    ``/media``、``/run/media`` 与 ``/mnt`` 三种常见挂载点。目录是否真的
+    挂载了 RPI-RP2 由 :func:`find_uf2_volumes` 通过标识文件判断。
+
+    Returns:
+        现有目录的路径列表；枚举失败时返回空列表。
+    """
+    if sys.platform.startswith("win"):
+        import ctypes
+        import string
+
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+        return [
+            f"{letter}:\\"
+            for index, letter in enumerate(string.ascii_uppercase)
+            if mask & (1 << index)
+        ]
+    if sys.platform == "darwin":
+        return glob.glob("/Volumes/*")
+    roots = (
+        glob.glob("/media/*/*")
+        + glob.glob("/run/media/*/*")
+        + glob.glob("/mnt/*")
+    )
+    return [root for root in roots if os.path.isdir(root)]
+
+
+def find_uf2_volumes(
+    *, roots_fn: Optional[Callable[[], Any]] = None
+) -> list[str]:
+    """查找包含 ``INFO_UF2.TXT`` 的 RP2040 BOOTSEL 磁盘根目录。
+
+    Args:
+        roots_fn: 挂载点枚举函数，默认 :func:`_default_uf2_roots`；测试可
+            注入假挂载点列表。
+
+    Returns:
+        已验证存在的磁盘根目录列表；没有磁盘或枚举失败时返回空列表。
+    """
+    if roots_fn is None:
+        roots_fn = _default_uf2_roots
+    try:
+        roots = list(roots_fn())
+    except (ImportError, OSError, RuntimeError, TypeError):
+        return []
+    found: list[str] = []
+    for root in roots:
+        if not isinstance(root, (str, os.PathLike)):
+            continue
+        text = os.fspath(root)
+        if text and os.path.isfile(os.path.join(text, UF2_INFO_FILENAME)):
+            found.append(text)
+    return found
+
+
+def _flush_uf2(path: str) -> None:
+    """尽量把已写入的 UF2 刷到物理磁盘。
+
+    设备在写入完成后会立即重启，若数据仍停留在系统缓存中，可能读到不完整
+    的镜像。先对目标文件 ``fsync``，再调用 ``os.sync``（Windows 无此函数
+    时自动跳过）；任何失败都只忽略，由后续回读 ``info`` 判断真实结果。
+
+    Args:
+        path: 刚拷贝完成的 UF2 目标路径。
+    """
+    try:
+        descriptor = os.open(path, os.O_RDONLY)
+    except OSError:
+        descriptor = None
+    if descriptor is not None:
+        try:
+            os.fsync(descriptor)
+        except OSError:
+            pass
+        finally:
+            os.close(descriptor)
+    sync = getattr(os, "sync", None)
+    if callable(sync):
+        sync()
 
 
 def _default_ephemeral_socket() -> socket.socket:
@@ -577,29 +742,37 @@ class DeviceLink:
         *,
         timeout_s: float = 3.0,
         serial_factory: Optional[Callable[[str], Any]] = None,
+        settle_s: float = 0.15,
     ) -> dict[str, Any]:
         """通过 USB CDC 串口发送一条 PRV 命令并等待 ``@PRV:`` 应答。
 
         普通串口日志会被逐行跳过，只有合法 ``@PRV:`` JSON 对象才会返回。
-        串口在 ``finally`` 中关闭，超时或异常都不会泄漏句柄。
+        串口在 ``finally`` 中关闭，超时或异常都不会泄漏句柄。刚打开 CDC 时
+        主机端 DTR 建立需要一点时间，因此默认先等待 ``settle_s`` 秒并清空
+        输入缓冲，避免设备启动日志把真正的应答顶掉。
 
         Args:
             port: 串口设备名，例如 ``"COM7"``。
             command: 命令名字符串或包含 ``prv`` 字段的字典。
             timeout_s: 等待应答的秒数，必须为有限正数。
             serial_factory: 可选串口工厂，默认 :func:`_default_serial_factory`。
+            settle_s: 打开串口后的建立等待秒数，必须为有限的非负数；
+                测试可传 ``0`` 以跳过真实等待。
 
         Returns:
             设备的 ``@PRV`` 应答字典；超时返回 ``prv=error`` 的错误字典。
 
         Raises:
-            ValueError: 端口为空、命令非法或超时参数非法。
+            ValueError: 端口为空、命令非法、超时或建立等待参数非法。
         """
         if not isinstance(port, str) or not port.strip():
             raise ValueError("串口名称不能为空")
         timeout = float(timeout_s)
         if not math.isfinite(timeout) or timeout <= 0.0:
             raise ValueError("串口超时必须是有限正数")
+        settle = float(settle_s)
+        if not math.isfinite(settle) or settle < 0.0:
+            raise ValueError("串口建立等待必须是有限的非负数")
         payload = _normalize_prv_command(command)
         factory = serial_factory or _default_serial_factory
         encoded = json.dumps(
@@ -608,6 +781,11 @@ class DeviceLink:
 
         ser = factory(port)
         try:
+            if settle > 0.0:
+                time.sleep(settle)
+            reset = getattr(ser, "reset_input_buffer", None)
+            if callable(reset):
+                reset()
             ser.write(encoded + b"\n")
             flush = getattr(ser, "flush", None)
             if callable(flush):
@@ -952,6 +1130,259 @@ class DeviceLink:
                 # 绝不再触碰已关闭的句柄。
                 break
             self._handle_datagram(data, address)
+
+
+def read_usb_firmware_info(
+    port: Optional[str] = None,
+    *,
+    ports_fn: Optional[Callable[[], Any]] = None,
+    serial_factory: Optional[Callable[[str], Any]] = None,
+    timeout_s: float = 3.0,
+    settle_s: float = 0.15,
+) -> dict[str, Any]:
+    """读取 Pico W 的 USB 固件信息（``{"prv":"info"}``）。
+
+    未指定 ``port`` 时自动枚举 Raspberry Pi VID 串口，并依次尝试，直到
+    某个端口返回合法 ``prv=info`` 应答。返回字段只保留界面与刷机流程真正
+    需要的项，并把不认识的版本号/指令集折叠为安全默认值。
+
+    Args:
+        port: 指定串口设备名；``None`` 或空串表示自动枚举。
+        ports_fn: 串口枚举函数，默认 :func:`find_pico_usb_ports`；测试可注入。
+        serial_factory: 串口工厂，默认 :func:`_default_serial_factory`。
+        timeout_s: 单次 ``info`` 等待秒数。
+        settle_s: 打开 CDC 后的建立等待秒数。
+
+    Returns:
+        ``ok=True`` 时包含 ``port``、``fw``、``cmdset``、``supports_bootsel``、
+        ``mac``、``wifi``、``wx`` 与 ``wx_err``；失败时返回 ``ok=False``
+        与可展示的 ``error``。
+    """
+    requested = ""
+    if port is not None:
+        if not isinstance(port, str):
+            raise ValueError("串口名称必须是字符串")
+        requested = port.strip()
+
+    if requested:
+        candidates = [requested]
+    else:
+        enumerator = ports_fn or find_pico_usb_ports
+        try:
+            ports = list(enumerator())
+        except (ImportError, OSError, RuntimeError, TypeError):
+            ports = []
+        candidates = []
+        for item in ports:
+            if isinstance(item, str):
+                device = item
+            elif isinstance(item, dict):
+                device = item.get("device")
+            else:
+                device = getattr(item, "device", None)
+            if isinstance(device, str) and device:
+                candidates.append(device)
+
+    if not candidates:
+        return {
+            "ok": False,
+            "error": "没有检测到 Pico W USB 串口，请确认 USB 数据线已连接",
+        }
+
+    last_error = ""
+    for candidate in candidates:
+        try:
+            response = DeviceLink.usb_command(
+                candidate,
+                {"prv": "info"},
+                timeout_s=timeout_s,
+                serial_factory=serial_factory,
+                settle_s=settle_s,
+            )
+        except (OSError, ValueError) as exc:
+            last_error = str(exc) or type(exc).__name__
+            continue
+        if response.get("prv") != "info":
+            last_error = str(
+                response.get("message")
+                or response.get("err")
+                or "设备未返回 info 应答"
+            )
+            continue
+
+        raw_cmdset = response.get("cmdset")
+        if (
+            isinstance(raw_cmdset, int)
+            and not isinstance(raw_cmdset, bool)
+            and raw_cmdset >= 0
+        ):
+            cmdset = raw_cmdset
+        else:
+            cmdset = 0
+        raw_fw = response.get("fw")
+        fw = (
+            str(raw_fw)[:_MAX_FW_LENGTH]
+            if isinstance(raw_fw, str)
+            else ""
+        )
+        return {
+            "ok": True,
+            "port": candidate,
+            "fw": fw,
+            "cmdset": cmdset,
+            "supports_bootsel": cmdset >= MIN_BOOTSEL_CMDSET,
+            "mac": str(response.get("mac") or "")[:32],
+            "wifi": bool(response.get("wifi")),
+            "wx": bool(response.get("wx")),
+            "wx_err": str(response.get("wx_err") or "")[:80],
+        }
+
+    return {"ok": False, "error": last_error or "设备没有回应 info 指令"}
+
+
+def flash_pico_via_usb(
+    uf2_path: str,
+    port: Optional[str] = None,
+    on_progress: Optional[ProgressCallback] = None,
+    *,
+    ports_fn: Optional[Callable[[], Any]] = None,
+    serial_factory: Optional[Callable[[str], Any]] = None,
+    roots_fn: Optional[Callable[[], Any]] = None,
+    copy_fn: Optional[Callable[[str, str], Any]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+    monotonic_fn: Optional[Callable[[], float]] = None,
+    bootsel_timeout_s: float = 25.0,
+    reboot_timeout_s: float = 40.0,
+    poll_interval_s: float = 0.5,
+    command_timeout_s: float = 3.0,
+    settle_s: float = 0.15,
+) -> dict[str, Any]:
+    """免按键把 UF2 固件刷进封壳内的 Pico W。
+
+    完整链路：校验 UF2 → 读取 ``info`` 并确认 ``cmdset >= 2`` → 发送
+    ``bootsel`` 等待 ``status=rebooting`` → 轮询 ``RPI-RP2`` 磁盘 →
+    拷贝并刷盘 → 等待设备重新枚举 CDC → 回读新 ``info``。
+
+    Args:
+        uf2_path: 待烧录的 UF2 路径，入口处一次性校验。
+        port: 指定串口；``None`` 时自动枚举。
+        on_progress: 进度回调 ``(phase, progress, message)``，可为 ``None``。
+        ports_fn: 串口枚举函数，默认 :func:`find_pico_usb_ports`。
+        serial_factory: 串口工厂，默认 :func:`_default_serial_factory`。
+        roots_fn: 磁盘挂载点枚举函数，默认 :func:`_default_uf2_roots`。
+        copy_fn: 文件拷贝函数，默认 :func:`shutil.copyfile`。
+        sleep_fn: 轮询等待函数，默认 :func:`time.sleep`。
+        monotonic_fn: 单调时钟，默认 :func:`time.monotonic`。
+        bootsel_timeout_s: 等待 RPI-RP2 磁盘出现的秒数。
+        reboot_timeout_s: 等待设备重新枚举并回读 info 的秒数。
+        poll_interval_s: 两次轮询之间的等待秒数。
+        command_timeout_s: 单条 USB 指令的等待秒数。
+        settle_s: 打开 CDC 后的建立等待秒数。
+
+    Returns:
+        ``ok=True``、``uf2``、``old_info``、``new_info`` 与 ``message``。
+
+    Raises:
+        ValueError: UF2 路径或文件内容不合法。
+        RuntimeError: 设备不支持免按键升级、bootsel 未确认、磁盘未出现、
+            写入失败或设备未重新枚举；消息可直接展示给用户。
+    """
+    uf2 = validate_uf2_file(uf2_path)
+    report = on_progress or (lambda _phase, _progress, _message: None)
+    sleep = sleep_fn or time.sleep
+    clock = monotonic_fn or time.monotonic
+    copy = copy_fn or shutil.copyfile
+
+    report("checking", 2, "正在检查 USB 设备…")
+    info = read_usb_firmware_info(
+        port,
+        ports_fn=ports_fn,
+        serial_factory=serial_factory,
+        timeout_s=command_timeout_s,
+        settle_s=settle_s,
+    )
+    if not info.get("ok"):
+        raise RuntimeError(str(info.get("error") or "读取设备信息失败"))
+    if int(info.get("cmdset") or 0) < MIN_BOOTSEL_CMDSET:
+        raise RuntimeError(
+            "当前固件不支持免按键升级（cmdset 低于 2）。首次升级需要拧下"
+            "后盖 2 颗 M2.5 螺丝，按住 BOOTSEL 插 USB，把 .uf2 拷进 "
+            "RPI-RP2 磁盘；烧录本版本后即可免拆壳升级。"
+        )
+
+    detected_port = str(info.get("port") or "")
+    report(
+        "info",
+        10,
+        f"已连接 {detected_port}，当前固件 {info.get('fw') or '未知'}",
+    )
+    report("bootsel", 20, "正在请求设备进入 BOOTSEL…")
+    reply = DeviceLink.usb_command(
+        detected_port,
+        {"prv": "bootsel"},
+        timeout_s=command_timeout_s,
+        serial_factory=serial_factory,
+        settle_s=settle_s,
+    )
+    if reply.get("status") != "rebooting":
+        raise RuntimeError(
+            "设备未确认进入 BOOTSEL："
+            f"{reply.get('err') or reply.get('message') or reply}"
+        )
+
+    report("waiting_bootsel", 30, "等待 RPI-RP2 磁盘出现…")
+    deadline = clock() + float(bootsel_timeout_s)
+    volume = ""
+    while clock() < deadline:
+        volumes = find_uf2_volumes(roots_fn=roots_fn)
+        if volumes:
+            volume = volumes[0]
+            break
+        sleep(poll_interval_s)
+    if not volume:
+        raise RuntimeError(
+            "等待 RPI-RP2 磁盘超时。请检查 USB 线是否只供电不传数据，"
+            "或确认系统是否挂载了新磁盘。"
+        )
+
+    destination = os.path.join(volume, os.path.basename(uf2))
+    report("copying", 55, f"正在写入 {os.path.basename(uf2)}…")
+    try:
+        copy(uf2, destination)
+    except OSError as exc:
+        raise RuntimeError(f"写入 UF2 失败：{exc}") from exc
+    report("flushing", 70, "正在刷盘，等待设备重启…")
+    _flush_uf2(destination)
+
+    report("waiting_device", 80, "等待设备以新固件重新枚举…")
+    deadline = clock() + float(reboot_timeout_s)
+    new_info: Optional[dict[str, Any]] = None
+    while clock() < deadline:
+        candidate = read_usb_firmware_info(
+            None,
+            ports_fn=ports_fn,
+            serial_factory=serial_factory,
+            timeout_s=min(2.0, command_timeout_s),
+            settle_s=settle_s,
+        )
+        if candidate.get("ok"):
+            new_info = candidate
+            break
+        sleep(poll_interval_s)
+    if new_info is None:
+        raise RuntimeError(
+            "固件已写入，但设备没有重新枚举。请拔插一次 USB 后重新检测。"
+        )
+
+    message = f"升级完成：{new_info.get('fw') or '新固件'} 已运行"
+    report("done", 100, message)
+    return {
+        "ok": True,
+        "uf2": uf2,
+        "old_info": info,
+        "new_info": new_info,
+        "message": message,
+    }
 
 
 def _default_netsh(args: list[str]) -> subprocess.CompletedProcess:

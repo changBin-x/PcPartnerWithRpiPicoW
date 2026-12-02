@@ -66,6 +66,12 @@ _BRIDGE_JS = """
           previous_ssid: previous_ssid || "",
         }),
       run_diagnostics: () => request("/api/diagnostics/run", {}),
+      usb_firmware_info: (port) =>
+        request("/api/firmware/usb_info", { port: port || "" }),
+      flash_firmware: (uf2_path, port) =>
+        request("/api/firmware/flash", { uf2_path: uf2_path, port: port || "" }),
+      get_firmware_status: () => request("/api/firmware/status"),
+      pick_firmware_file: () => Promise.resolve({ ok: false, unsupported: true }),
       close_to_tray: () => Promise.resolve({ ok: true, action: "close_to_tray" }),
       quit_app: () => request("/api/app/quit", {}),
     },

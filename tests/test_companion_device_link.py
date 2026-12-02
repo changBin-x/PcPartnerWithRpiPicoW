@@ -17,6 +17,7 @@ import os
 import queue
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -33,8 +34,13 @@ from companion.device_link import (
     DeviceLink,
     DeviceStatus,
     SoftapWifiHelper,
+    default_uf2_path,
     find_pico_usb_ports,
+    find_uf2_volumes,
+    flash_pico_via_usb,
     parse_prv_response_line,
+    read_usb_firmware_info,
+    validate_uf2_file,
 )
 from companion.weather import WeatherSnapshot
 
@@ -999,6 +1005,558 @@ class DefaultNetshTests(unittest.TestCase):
         device_link._default_netsh(["wlan", "show", "interfaces"])
         _args, kwargs = run_mock.call_args
         self.assertEqual(kwargs["encoding"], "mbcs")
+
+
+class Uf2FileTests(unittest.TestCase):
+    """验证 UF2 边界校验、默认固件探测与 BOOTSEL 磁盘枚举。"""
+
+    def setUp(self):
+        """创建隔离的临时目录。"""
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def _write_uf2(
+        self,
+        name: str = "firmware.uf2",
+        *,
+        header: bytes = device_link.UF2_MAGIC,
+        size: int = device_link.UF2_BLOCK_SIZE,
+    ) -> str:
+        """写入一个指定文件头与大小的假 UF2 文件。
+
+        Args:
+            name: 文件名。
+            header: 文件开头字节。
+            size: 文件总字节数。
+
+        Returns:
+            文件绝对路径字符串。
+        """
+        path = self.root / name
+        payload = bytearray(header)
+        if size > len(payload):
+            payload.extend(b"\x00" * (size - len(payload)))
+        path.write_bytes(bytes(payload[:size]))
+        return str(path)
+
+    def test_validate_accepts_well_formed_uf2(self):
+        """合法 UF2 返回绝对路径，允许首尾空白与大小写后缀。"""
+        path = self._write_uf2()
+        self.assertEqual(validate_uf2_file(path), os.path.abspath(path))
+        self.assertEqual(
+            validate_uf2_file(f"  {path}  "), os.path.abspath(path)
+        )
+        self.assertEqual(
+            validate_uf2_file(Path(path)), os.path.abspath(path)
+        )
+        upper = self._write_uf2(name="FIRMWARE.UF2")
+        self.assertEqual(validate_uf2_file(upper), os.path.abspath(upper))
+
+    def test_validate_rejects_invalid_inputs(self):
+        """空路径、目录、错误后缀、空文件、非 512 倍数与坏魔法都拒绝。"""
+        wrong_suffix = self.root / "firmware.bin"
+        wrong_suffix.write_bytes(device_link.UF2_MAGIC + b"\x00" * 508)
+        empty = self.root / "empty.uf2"
+        empty.write_bytes(b"")
+        misaligned = self.root / "odd.uf2"
+        misaligned.write_bytes(device_link.UF2_MAGIC + b"\x00" * 400)
+        bad_magic = self.root / "bad.uf2"
+        bad_magic.write_bytes(b"NOPE" + b"\x00" * 508)
+        directory = self.root / "folder.uf2"
+        directory.mkdir()
+
+        cases = (
+            ("", "不能为空"),
+            ("   ", "不能为空"),
+            (None, "不能为空"),
+            (123, "不能为空"),
+            (str(self.root / "missing.uf2"), "找不到"),
+            (str(directory), "不是文件"),
+            (str(wrong_suffix), "后缀"),
+            (str(empty), "为空"),
+            (str(misaligned), "整数倍"),
+            (str(bad_magic), "文件头"),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as ctx:
+                    validate_uf2_file(value)
+                self.assertIn(expected, str(ctx.exception))
+
+    def test_default_uf2_path_only_returns_existing_build(self):
+        """只在构建产物真实存在时返回路径。"""
+        target = self.root / "pico_status_screen.uf2"
+        target.write_bytes(device_link.UF2_MAGIC + b"\x00" * 508)
+        with mock.patch.object(
+            device_link, "resource_path", return_value=target
+        ):
+            self.assertEqual(default_uf2_path(), str(target))
+
+        with mock.patch.object(
+            device_link,
+            "resource_path",
+            return_value=self.root / "missing.uf2",
+        ):
+            self.assertIsNone(default_uf2_path())
+
+    def test_find_uf2_volumes_requires_info_file(self):
+        """只有包含 INFO_UF2.TXT 的挂载点才算 BOOTSEL 磁盘。"""
+        good = self.root / "RPI-RP2"
+        good.mkdir()
+        (good / device_link.UF2_INFO_FILENAME).write_text(
+            "UF2 Bootloader", encoding="utf-8"
+        )
+        empty = self.root / "USB-DISK"
+        empty.mkdir()
+        missing = self.root / "not-mounted"
+
+        found = find_uf2_volumes(
+            roots_fn=lambda: [str(empty), str(good), str(missing)]
+        )
+        self.assertEqual(found, [str(good)])
+
+        def broken_roots():
+            """模拟挂载点枚举失败。"""
+            raise OSError("enumeration failed")
+
+        self.assertEqual(find_uf2_volumes(roots_fn=broken_roots), [])
+
+
+class ScriptedSerial:
+    """按写入的 PRV 命令返回预设应答的串口替身。
+
+    每次 ``usb_command`` 都会打开一个新实例，因此这里用共享 ``state``
+    模拟“设备重启后固件版本变化”；``handlers`` 把命令名映射到应答生成器。
+    """
+
+    def __init__(self, state, handlers):
+        """保存共享状态与命令处理器。"""
+        self.state = state
+        self.handlers = handlers
+        self.pending = []
+        self.commands = []
+        self.closed = False
+
+    def reset_input_buffer(self):
+        """清空待读缓冲区，与 pyserial 对齐。"""
+        self.pending.clear()
+
+    def write(self, data):
+        """解析命令并生成对应应答行。"""
+        payload = json.loads(bytes(data).decode("utf-8").strip())
+        self.commands.append(payload)
+        handler = self.handlers.get(payload.get("prv"))
+        if handler is not None:
+            line = handler(self.state)
+            if line:
+                self.pending.append(line.encode("utf-8") + b"\n")
+        return len(data)
+
+    def flush(self):
+        """空实现，与真实串口 API 对齐。"""
+
+    def readline(self):
+        """返回下一条应答；没有应答时返回空字节串。"""
+        if self.pending:
+            return self.pending.pop(0)
+        return b""
+
+    def close(self):
+        """标记串口已关闭。"""
+        self.closed = True
+
+
+class FakeClock:
+    """可手动推进的单调时钟，保证轮询循环在测试中快速结束。"""
+
+    def __init__(self, step: float = 1.0):
+        """初始化时间与每次 sleep 的最小步进。"""
+        self.now = 0.0
+        self.step = step
+        self.sleeps = []
+
+    def __call__(self):
+        """返回当前时间。"""
+        return self.now
+
+    def sleep(self, seconds):
+        """记录等待并推进时间，至少前进 ``step`` 秒。"""
+        self.sleeps.append(seconds)
+        self.now += max(float(seconds), self.step)
+
+
+def _info_handler(state):
+    """按共享状态生成 ``prv=info`` 应答。"""
+    return "@PRV:" + json.dumps(
+        {
+            "prv": "info",
+            "fw": state.get("fw", ""),
+            "cmdset": state.get("cmdset", 0),
+            "mac": "AABBCCDDEEFF",
+            "wifi": True,
+            "wx": False,
+            "wx_err": "",
+        },
+        separators=(",", ":"),
+    )
+
+
+def _bootsel_handler(state):
+    """确认 bootsel 并模拟设备重启后换成新版本。"""
+    state["fw"] = "1.6.0"
+    state["cmdset"] = 2
+    return '@PRV:{"prv":"ack","cmd":"bootsel","status":"rebooting"}'
+
+
+class UsbFirmwareInfoTests(unittest.TestCase):
+    """验证 ``info`` 读取的结构化结果与失败折叠。"""
+
+    def test_reads_structured_info_from_named_port(self):
+        """指定串口时直接打开并返回能力字段。"""
+        serial = FakeSerial(
+            [
+                b"[boot] ready\n",
+                b'@PRV:{"prv":"info","fw":"1.6.0","cmdset":2,'
+                b'"mac":"AABBCCDDEEFF","wifi":true,"wx":false,'
+                b'"wx_err":"tls"}\n',
+            ]
+        )
+        info = read_usb_firmware_info(
+            "COM7",
+            serial_factory=lambda _port: serial,
+            timeout_s=0.2,
+            settle_s=0,
+        )
+
+        self.assertIs(info["ok"], True)
+        self.assertEqual(info["port"], "COM7")
+        self.assertEqual(info["fw"], "1.6.0")
+        self.assertEqual(info["cmdset"], 2)
+        self.assertIs(info["supports_bootsel"], True)
+        self.assertEqual(info["mac"], "AABBCCDDEEFF")
+        self.assertIs(info["wifi"], True)
+        self.assertIs(info["wx"], False)
+        self.assertEqual(info["wx_err"], "tls")
+        self.assertEqual(serial.written, b'{"prv":"info"}\n')
+        self.assertTrue(serial.closed)
+
+    def test_enumerates_and_skips_silent_port(self):
+        """自动枚举时跳过无应答端口，返回第一个可通信设备。"""
+        silent = FakeSerial([])
+        good = FakeSerial(
+            [b'@PRV:{"prv":"info","fw":"1.5.0","cmdset":2}\n']
+        )
+        serials = {"COM1": silent, "COM2": good}
+
+        info = read_usb_firmware_info(
+            None,
+            ports_fn=lambda: [
+                {"device": "COM1"},
+                {"device": "COM2"},
+            ],
+            serial_factory=lambda port: serials[port],
+            timeout_s=0.02,
+            settle_s=0,
+        )
+
+        self.assertIs(info["ok"], True)
+        self.assertEqual(info["port"], "COM2")
+        self.assertTrue(silent.closed)
+        self.assertTrue(good.closed)
+
+    def test_ports_fn_accepts_plain_device_names(self):
+        """注入的枚举器直接返回字符串时也能识别。"""
+        serial = FakeSerial(
+            [b'@PRV:{"prv":"info","fw":"1.5.0","cmdset":2}\n']
+        )
+        info = read_usb_firmware_info(
+            None,
+            ports_fn=lambda: ["COM7"],
+            serial_factory=lambda _port: serial,
+            timeout_s=0.2,
+            settle_s=0,
+        )
+        self.assertIs(info["ok"], True)
+        self.assertEqual(info["port"], "COM7")
+
+    def test_missing_port_and_invalid_cmdset_are_safe(self):
+        """没有设备时返回可展示错误；cmdset 为布尔/缺失时按 0 处理。"""
+        missing = read_usb_firmware_info(
+            None, ports_fn=lambda: [], settle_s=0
+        )
+        self.assertIs(missing["ok"], False)
+        self.assertIn("没有检测到", missing["error"])
+
+        serial = FakeSerial(
+            [b'@PRV:{"prv":"info","fw":"1.5.0","cmdset":true}\n']
+        )
+        info = read_usb_firmware_info(
+            "COM7",
+            serial_factory=lambda _port: serial,
+            timeout_s=0.2,
+            settle_s=0,
+        )
+        self.assertIs(info["ok"], True)
+        self.assertEqual(info["cmdset"], 0)
+        self.assertIs(info["supports_bootsel"], False)
+
+    def test_serial_open_error_is_reported(self):
+        """串口打不开时返回错误字典而不是抛出堆栈。"""
+
+        def factory(_port):
+            """模拟串口被占用。"""
+            raise OSError("access denied")
+
+        info = read_usb_firmware_info(
+            "COM7", serial_factory=factory, settle_s=0
+        )
+        self.assertIs(info["ok"], False)
+        self.assertIn("access denied", info["error"])
+
+
+class FlashPicoViaUsbTests(unittest.TestCase):
+    """验证免按键刷机的完整链路与各失败分支。"""
+
+    def setUp(self):
+        """创建临时目录、合法 UF2 与 RPI-RP2 挂载点。"""
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.uf2 = self.root / "pico_status_screen.uf2"
+        self.uf2.write_bytes(device_link.UF2_MAGIC + b"\x00" * 508)
+        self.volume = self.root / "RPI-RP2"
+        self.volume.mkdir()
+        (self.volume / device_link.UF2_INFO_FILENAME).write_text(
+            "UF2 Bootloader", encoding="utf-8"
+        )
+
+    def _run_flash(self, *, state, handlers, **overrides):
+        """用脚本化串口执行一次刷机，返回结果、进度与拷贝记录。
+
+        Args:
+            state: 串口共享状态。
+            handlers: 命令处理器映射。
+            **overrides: 覆盖默认刷机参数。
+
+        Returns:
+            ``(结果, 进度事件列表, 拷贝记录列表, 串口实例列表)``。
+        """
+        events = []
+        copied = []
+        serials = []
+        clock = FakeClock()
+
+        def factory(port):
+            """创建新的脚本化串口并记录。"""
+            serial = ScriptedSerial(state, handlers)
+            serials.append(serial)
+            return serial
+
+        params = {
+            "ports_fn": lambda: [{"device": "COM7"}],
+            "serial_factory": factory,
+            "roots_fn": lambda: [str(self.volume)],
+            "copy_fn": lambda src, dst: copied.append((src, dst)),
+            "sleep_fn": clock.sleep,
+            "monotonic_fn": clock,
+            "bootsel_timeout_s": 5.0,
+            "reboot_timeout_s": 10.0,
+            "poll_interval_s": 0.5,
+            "command_timeout_s": 0.2,
+            "settle_s": 0,
+            "on_progress": lambda phase, progress, message: events.append(
+                (phase, progress, message)
+            ),
+        }
+        params.update(overrides)
+        result = flash_pico_via_usb(str(self.uf2), **params)
+        return result, events, copied, serials
+
+    @staticmethod
+    def _commands(serials):
+        """展开所有串口收到的命令字典。"""
+        return [
+            command
+            for serial in serials
+            for command in serial.commands
+        ]
+
+    def test_full_chain_copies_flashes_and_reads_new_version(self):
+        """完整链路按序推进进度、拷贝到 RPI-RP2 并回读新版本。"""
+        state = {"fw": "1.5.0", "cmdset": 2}
+        handlers = {
+            "info": _info_handler,
+            "bootsel": _bootsel_handler,
+        }
+        with mock.patch.object(device_link, "_flush_uf2") as flush:
+            result, events, copied, serials = self._run_flash(
+                state=state, handlers=handlers
+            )
+
+        self.assertIs(result["ok"], True)
+        self.assertEqual(result["old_info"]["fw"], "1.5.0")
+        self.assertEqual(result["new_info"]["fw"], "1.6.0")
+        self.assertEqual(
+            copied,
+            [
+                (
+                    os.path.abspath(str(self.uf2)),
+                    os.path.join(str(self.volume), self.uf2.name),
+                )
+            ],
+        )
+        flush.assert_called_once_with(
+            os.path.join(str(self.volume), self.uf2.name)
+        )
+
+        phases = [item[0] for item in events]
+        for expected in (
+            "checking",
+            "info",
+            "bootsel",
+            "waiting_bootsel",
+            "copying",
+            "flushing",
+            "waiting_device",
+            "done",
+        ):
+            with self.subTest(phase=expected):
+                self.assertIn(expected, phases)
+        self.assertEqual(events[-1][1], 100)
+        values = [item[1] for item in events]
+        self.assertEqual(values, sorted(values))
+        self.assertIn(
+            "bootsel",
+            [command.get("prv") for command in self._commands(serials)],
+        )
+
+    def test_default_copy_really_writes_uf2_into_volume(self):
+        """不注入 copy_fn 时使用 shutil.copyfile，真实写入挂载点。"""
+        state = {"fw": "1.5.0", "cmdset": 2}
+        handlers = {
+            "info": _info_handler,
+            "bootsel": _bootsel_handler,
+        }
+        result, _events, _copied, _serials = self._run_flash(
+            state=state, handlers=handlers, copy_fn=None
+        )
+
+        self.assertIs(result["ok"], True)
+        destination = self.volume / self.uf2.name
+        self.assertTrue(destination.is_file())
+        self.assertEqual(destination.read_bytes(), self.uf2.read_bytes())
+
+    def test_old_firmware_is_rejected_before_bootsel(self):
+        """cmdset=1 的旧固件立即失败，提示开壳且不发送 bootsel。"""
+        state = {"fw": "1.4.0", "cmdset": 1}
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_flash(
+                state=state, handlers={"info": _info_handler}
+            )
+
+        message = str(ctx.exception)
+        self.assertIn("cmdset", message)
+        self.assertIn("后盖", message)
+        self.assertIn("BOOTSEL", message)
+
+    def test_bootsel_not_confirmed_fails(self):
+        """设备返回 unsupported 时不得继续等待磁盘。"""
+        state = {"fw": "1.5.0", "cmdset": 2}
+        handlers = {
+            "info": _info_handler,
+            "bootsel": lambda _state: (
+                '{"prv":"err","cmd":"bootsel","status":"unsupported"}'
+            ),
+        }
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_flash(state=state, handlers=handlers)
+        self.assertIn("未确认", str(ctx.exception))
+
+    def test_missing_bootsel_volume_times_out(self):
+        """RPI-RP2 一直不出现时报超时，且不执行拷贝。"""
+        state = {"fw": "1.5.0", "cmdset": 2}
+        handlers = {
+            "info": _info_handler,
+            "bootsel": _bootsel_handler,
+        }
+        copied = []
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_flash(
+                state=state,
+                handlers=handlers,
+                roots_fn=lambda: [],
+                copy_fn=lambda src, dst: copied.append((src, dst)),
+                bootsel_timeout_s=3.0,
+            )
+        self.assertIn("RPI-RP2", str(ctx.exception))
+        self.assertEqual(copied, [])
+
+    def test_copy_failure_is_wrapped_with_readable_message(self):
+        """磁盘写入失败转成可展示的 RuntimeError。"""
+        state = {"fw": "1.5.0", "cmdset": 2}
+        handlers = {
+            "info": _info_handler,
+            "bootsel": _bootsel_handler,
+        }
+
+        def failing_copy(_src, _dst):
+            """模拟磁盘已满或权限不足。"""
+            raise OSError("disk full")
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_flash(
+                state=state,
+                handlers=handlers,
+                copy_fn=failing_copy,
+            )
+        self.assertIn("写入 UF2 失败", str(ctx.exception))
+        self.assertIn("disk full", str(ctx.exception))
+
+    def test_missing_reenumeration_times_out(self):
+        """固件写入后设备没有重新枚举时报超时。"""
+        state = {"fw": "1.5.0", "cmdset": 2}
+        handlers = {
+            "info": _info_handler,
+            "bootsel": _bootsel_handler,
+        }
+        enumeration = {"count": 0}
+
+        def ports_fn():
+            """首次读取 info 时返回设备，重启后不再枚举到。"""
+            enumeration["count"] += 1
+            if enumeration["count"] == 1:
+                return [{"device": "COM7"}]
+            return []
+
+        with mock.patch.object(device_link, "_flush_uf2"):
+            with self.assertRaises(RuntimeError) as ctx:
+                self._run_flash(
+                    state=state,
+                    handlers=handlers,
+                    ports_fn=ports_fn,
+                    reboot_timeout_s=3.0,
+                )
+        self.assertIn("没有重新枚举", str(ctx.exception))
+
+    def test_invalid_uf2_is_rejected_before_touching_device(self):
+        """入口校验失败时不打开任何串口。"""
+        serials = []
+
+        def factory(port):
+            """记录不应发生的串口打开。"""
+            serials.append(port)
+            return FakeSerial([])
+
+        with self.assertRaises(ValueError):
+            flash_pico_via_usb(
+                str(self.root / "missing.uf2"),
+                ports_fn=lambda: [{"device": "COM7"}],
+                serial_factory=factory,
+                sleep_fn=lambda _seconds: None,
+                settle_s=0,
+            )
+        self.assertEqual(serials, [])
 
 
 if __name__ == "__main__":

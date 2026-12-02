@@ -49,7 +49,10 @@ from .city_db import CityDatabase, CityEntry, load_city_database, resource_path
 from .device_link import (
     DeviceLink,
     SoftapWifiHelper,
+    default_uf2_path,
     find_pico_usb_ports,
+    flash_pico_via_usb,
+    read_usb_firmware_info,
 )
 from .ipc import IpcClient, IpcServer, ipc_state_path
 from .metrics_runner import MetricsRunner
@@ -100,6 +103,9 @@ _DAEMON_ROUTES: dict[str, frozenset[str]] = {
     "/api/provision/softap_set_wifi": frozenset(("POST",)),
     "/api/provision/softap_restore": frozenset(("POST",)),
     "/api/diagnostics/run": frozenset(("POST",)),
+    "/api/firmware/usb_info": frozenset(("POST",)),
+    "/api/firmware/flash": frozenset(("POST",)),
+    "/api/firmware/status": frozenset(("GET",)),
     "/api/window/show": frozenset(("POST",)),
     "/api/app/quit": frozenset(("POST",)),
 }
@@ -403,6 +409,9 @@ class CompanionDaemon:
         autostart_setter: Optional[Callable[[bool], None]] = None,
         get_autostart_fn: Optional[Callable[[], bool]] = None,
         ipc_server_factory: Optional[Callable[[Any], IpcServer]] = None,
+        firmware_info_fn: Optional[Callable[..., dict[str, Any]]] = None,
+        firmware_flash_fn: Optional[Callable[..., dict[str, Any]]] = None,
+        firmware_default_fn: Optional[Callable[[], Optional[str]]] = None,
     ) -> None:
         """加载设置并组装各子系统，但不启动线程或绑定端口。
 
@@ -416,6 +425,9 @@ class CompanionDaemon:
             softap: SoftAP 编排器；``None`` 时创建真实 helper。
             autostart_setter: 自启动写入函数；``None`` 时使用注册表实现。
             ipc_server_factory: IPC 服务工厂，默认 :class:`IpcServer`。
+            firmware_info_fn: USB 固件信息读取函数；``None`` 时使用真实实现。
+            firmware_flash_fn: 免按键刷机函数；``None`` 时使用真实实现。
+            firmware_default_fn: 默认 UF2 探测函数；``None`` 时检查构建产物。
         """
         self._lock = threading.RLock()
         # 设置读改写专用锁：校验、合并、落盘与读取目标快照在同一临界区完成。
@@ -449,6 +461,14 @@ class CompanionDaemon:
         self._softap = softap if softap is not None else SoftapWifiHelper()
         self._set_autostart = autostart_setter or set_autostart
         self._get_autostart = get_autostart_fn or get_autostart
+        self._firmware_info = firmware_info_fn or read_usb_firmware_info
+        self._firmware_flash = firmware_flash_fn or flash_pico_via_usb
+        self._firmware_default = firmware_default_fn or default_uf2_path
+        # 刷机任务状态锁：后台 worker 与 IPC 请求线程共享同一份快照；
+        # 启动线程也在锁内完成，保证“检查 running + 置位”对并发请求原子。
+        self._firmware_lock = threading.RLock()
+        self._firmware_state: dict[str, Any] = self._fresh_firmware_state()
+        self._firmware_state["default_uf2"] = self._detect_default_uf2() or ""
 
         self._started = False
         self._stopped = False
@@ -477,6 +497,9 @@ class CompanionDaemon:
             "/api/provision/softap_set_wifi": self._api_softap_set_wifi,
             "/api/provision/softap_restore": self._api_softap_restore,
             "/api/diagnostics/run": self._api_diagnostics,
+            "/api/firmware/usb_info": self._api_firmware_usb_info,
+            "/api/firmware/flash": self._api_firmware_flash,
+            "/api/firmware/status": self._api_firmware_status,
             "/api/window/show": self._api_window_show,
             "/api/app/quit": self._api_app_quit,
         }
@@ -1159,6 +1182,186 @@ class CompanionDaemon:
             "checks": checks,
         }
 
+    @staticmethod
+    def _fresh_firmware_state() -> dict[str, Any]:
+        """返回一份初始刷机状态快照。
+
+        Returns:
+            未运行、进度 0 的状态字典；各字段均可直接 JSON 序列化。
+        """
+        return {
+            "running": False,
+            "phase": "idle",
+            "progress": 0,
+            "message": "",
+            "error": None,
+            "old_info": None,
+            "new_info": None,
+            "default_uf2": "",
+        }
+
+    def _detect_default_uf2(self) -> Optional[str]:
+        """探测默认 UF2 路径；探测失败按“没有构建产物”处理。
+
+        Returns:
+            默认固件路径；不存在或探测实现抛错时返回 ``None``。
+        """
+        try:
+            return self._firmware_default()
+        except (OSError, ValueError):
+            return None
+
+    def _api_firmware_usb_info(self, body: dict[str, Any]) -> dict[str, Any]:
+        """读取 USB 设备的固件信息，并顺带刷新默认 UF2 路径。
+
+        Args:
+            body: 可选的 ``{"port": "COM7"}``；缺省时自动枚举串口。
+
+        Returns:
+            ``ok=True`` 时含 ``info`` 与 ``default_uf2``；失败时含可展示的
+            ``error``。
+        """
+        port = body.get("port", "")
+        if not isinstance(port, str):
+            return {"ok": False, "err": "bad_type"}
+        default = self._detect_default_uf2() or ""
+        with self._firmware_lock:
+            self._firmware_state["default_uf2"] = default
+        try:
+            info = self._firmware_info(port.strip() or None)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {
+                "ok": False,
+                "error": str(exc) or type(exc).__name__,
+                "default_uf2": default,
+            }
+        if not isinstance(info, dict) or not info.get("ok"):
+            message = info.get("error") if isinstance(info, dict) else None
+            return {
+                "ok": False,
+                "error": str(message or "读取 USB 固件信息失败"),
+                "default_uf2": default,
+                "info": info if isinstance(info, dict) else None,
+            }
+        return {"ok": True, "info": info, "default_uf2": default}
+
+    def _api_firmware_flash(self, body: dict[str, Any]) -> dict[str, Any]:
+        """启动后台刷机任务；立即返回，进度由 ``/api/firmware/status`` 轮询。
+
+        刷机耗时 5~40 秒，远超 IPC 的 10 秒上限，因此这里只做参数校验、
+        并发保护与线程启动，绝不在请求线程内等待设备。
+
+        Args:
+            body: ``{"uf2_path": "...", "port": "COM7"}``；路径为空时
+                自动使用本地构建产物。
+
+        Returns:
+            启动成功时返回当前状态快照；报告缺失时返回 ``uf2_missing``，
+            已有任务时返回 ``busy``。
+        """
+        raw_path = body.get("uf2_path", "")
+        port = body.get("port", "")
+        if not isinstance(port, str):
+            return {"ok": False, "err": "bad_type", "error": "串口名称必须是字符串"}
+        if not isinstance(raw_path, str):
+            return {
+                "ok": False,
+                "err": "bad_type",
+                "error": "UF2 文件路径必须是字符串",
+            }
+        uf2 = raw_path.strip()
+        if not uf2:
+            uf2 = self._detect_default_uf2() or ""
+        if not uf2:
+            return {
+                "ok": False,
+                "err": "uf2_missing",
+                "error": "未找到 .uf2 固件，请先构建固件或手动选择文件",
+            }
+
+        with self._firmware_lock:
+            if self._firmware_state["running"]:
+                return {
+                    "ok": False,
+                    "err": "busy",
+                    "error": "已有刷机任务正在进行，请等待完成",
+                }
+            self._firmware_state = self._fresh_firmware_state()
+            self._firmware_state["default_uf2"] = (
+                self._detect_default_uf2() or ""
+            )
+            self._firmware_state.update(
+                running=True,
+                phase="starting",
+                message="正在启动刷机任务…",
+            )
+            thread = threading.Thread(
+                target=self._firmware_worker,
+                args=(uf2, port.strip()),
+                name="companion-firmware",
+                daemon=True,
+            )
+            # 在锁内 start：与 DeviceLink.start_listener 同理，并发请求
+            # 随后看到的状态一定是 running，不会重复启动第二个 worker。
+            thread.start()
+            snapshot = dict(self._firmware_state)
+        snapshot["ok"] = True
+        return snapshot
+
+    def _api_firmware_status(self, _body: dict[str, Any]) -> dict[str, Any]:
+        """返回当前刷机任务快照，供前端轮询。"""
+        with self._firmware_lock:
+            snapshot = dict(self._firmware_state)
+        snapshot["ok"] = True
+        return snapshot
+
+    def _firmware_worker(self, uf2_path: str, port: str) -> None:
+        """后台刷机线程：执行完整链路并把每阶段进度写回共享状态。
+
+        这是后台线程的边界：任何未捕获异常都必须在此折叠为 ``error`` 状态，
+        否则 ``running`` 会永久为真，界面再也无法发起下一次升级。
+
+        Args:
+            uf2_path: 已通过边界类型检查的 UF2 路径。
+            port: 指定串口；空串表示自动枚举。
+        """
+
+        def on_progress(phase: str, progress: int, message: str) -> None:
+            """把刷机回调转换为共享状态更新。"""
+            with self._firmware_lock:
+                self._firmware_state.update(
+                    phase=str(phase),
+                    progress=max(0, min(100, int(progress))),
+                    message=str(message),
+                )
+
+        try:
+            result = self._firmware_flash(
+                uf2_path, port or None, on_progress=on_progress
+            )
+            old_info = result.get("old_info")
+            new_info = result.get("new_info")
+            message = str(result.get("message") or "升级完成")
+        except Exception as exc:  # 后台边界：任何异常都要恢复 running 状态
+            with self._firmware_lock:
+                self._firmware_state.update(
+                    running=False,
+                    phase="error",
+                    error=str(exc) or type(exc).__name__,
+                    message="升级失败",
+                )
+            return
+        with self._firmware_lock:
+            self._firmware_state.update(
+                running=False,
+                phase="done",
+                progress=100,
+                message=message,
+                old_info=old_info,
+                new_info=new_info,
+                error=None,
+            )
+
     def _api_window_show(self, _body: dict[str, Any]) -> dict[str, Any]:
         """打开或前置主界面窗口。"""
         return {"ok": self.spawn_or_focus_ui()}
@@ -1223,6 +1426,59 @@ class WebUiBridge:
             "/api/provision/usb_set_wifi",
             {"port": port, "ssid": ssid, "psk": psk},
         )
+
+    def usb_firmware_info(self, port: str = "") -> dict[str, Any]:
+        """读取 Pico W 的 USB 固件信息与默认 UF2 路径。"""
+        return self._client.post(
+            "/api/firmware/usb_info", {"port": port}
+        )
+
+    def flash_firmware(self, uf2_path: str, port: str = "") -> dict[str, Any]:
+        """启动后台免按键刷机任务；结果通过状态接口轮询。"""
+        return self._client.post(
+            "/api/firmware/flash",
+            {"uf2_path": uf2_path, "port": port},
+        )
+
+    def get_firmware_status(self) -> dict[str, Any]:
+        """读取刷机任务快照。"""
+        return self._client.get("/api/firmware/status")
+
+    def pick_firmware_file(self) -> dict[str, Any]:
+        """在 pywebview 窗口中弹出文件选择器选择 ``.uf2``。
+
+        浏览器模式没有原生文件对话框，返回 ``unsupported`` 让前端提示用户
+        直接粘贴路径。
+
+        Returns:
+            ``{"ok": True, "path": "..."}``；用户取消时 ``path`` 为空串；
+            当前环境不支持文件对话框时返回 ``{"ok": False, "unsupported": True}``。
+        """
+        if webview is None:
+            return {"ok": False, "unsupported": True}
+        windows = getattr(webview, "windows", None)
+        if windows:
+            window = windows[0]
+        else:
+            active = getattr(webview, "active_window", None)
+            window = active() if callable(active) else None
+        if window is None:
+            return {"ok": False, "unsupported": True}
+        dialog = getattr(window, "create_file_dialog", None)
+        if not callable(dialog):
+            return {"ok": False, "unsupported": True}
+        try:
+            result = dialog(
+                getattr(webview, "OPEN_DIALOG", 10),
+                allow_multiple=False,
+                file_types=("UF2 固件 (*.uf2)",),
+            )
+        except (AttributeError, OSError, TypeError):
+            return {"ok": False, "unsupported": True}
+        if not result:
+            return {"ok": True, "path": ""}
+        path = result[0] if isinstance(result, (list, tuple)) else result
+        return {"ok": True, "path": str(path) if path else ""}
 
     def softap_connect(self, ap_ssid: str) -> dict[str, Any]:
         """切换到设备热点。"""

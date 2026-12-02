@@ -46,6 +46,10 @@ REQUIRED_RPC_METHODS = (
     "softap_set_wifi",
     "softap_restore",
     "run_diagnostics",
+    "usb_firmware_info",
+    "flash_firmware",
+    "get_firmware_status",
+    "pick_firmware_file",
     "close_to_tray",
     "quit_app",
 )
@@ -186,7 +190,7 @@ class WebUiAssetsTest(unittest.TestCase):
                 self.assertNotIn(forbidden_label, html)
 
     def test_required_dom_hooks(self) -> None:
-        """网卡、城市、向导与诊断入口使用约定 ID。"""
+        """网卡、城市、向导、诊断与固件升级入口使用约定 ID。"""
         html = _read_webui("index.html")
         for hook in (
             'id="nicSelect"',
@@ -194,9 +198,33 @@ class WebUiAssetsTest(unittest.TestCase):
             'id="cityCity"',
             'id="wizard"',
             'id="btnDiag"',
+            'id="btnFwDetect"',
+            'id="fwPath"',
+            'id="btnFwPick"',
+            'id="btnFwFlash"',
+            'id="fwProgressWrap"',
+            'id="fwMsg"',
         ):
             with self.subTest(hook=hook):
                 self.assertIn(hook, html)
+
+    def test_firmware_card_lives_in_device_view(self) -> None:
+        """USB 固件升级卡片必须位于「我的屏幕」视图内。"""
+        html = _read_webui("index.html")
+        start = html.index('id="v-device"')
+        end = html.index('id="v-settings"')
+        device_view = html[start:end]
+        for hook in (
+            'id="fwCard"',
+            'id="btnFwDetect"',
+            'id="fwPath"',
+            'id="btnFwPick"',
+            'id="btnFwFlash"',
+            'id="fwBar"',
+            'id="fwPhase"',
+        ):
+            with self.subTest(hook=hook):
+                self.assertIn(hook, device_view)
 
     def test_four_views_and_four_wizard_steps(self) -> None:
         """四个主视图与四步向导的结构完整。"""
@@ -210,7 +238,7 @@ class WebUiAssetsTest(unittest.TestCase):
         self.assertEqual(len(re.findall(r'class="wstep(?:\s|")', html)), 4)
 
     def test_app_js_static_contracts(self) -> None:
-        """脚本包含桥接、转义、向导与 NOVA 01 单主题的关键契约。"""
+        """脚本包含桥接、转义、向导、固件升级与 NOVA 01 单主题的关键契约。"""
         js = _read_webui("app.js")
         for token in (
             "window.pywebview",
@@ -219,6 +247,12 @@ class WebUiAssetsTest(unittest.TestCase):
             "bad_otp",
             "mode === 1",
             "THEMES.length === 1",
+            "usb_firmware_info",
+            "flash_firmware",
+            "get_firmware_status",
+            "pick_firmware_file",
+            "setFirmwareProgress",
+            "pollFirmwareStatus",
         ):
             with self.subTest(token=token):
                 self.assertIn(token, js)
