@@ -344,7 +344,9 @@ static void ntp_task(void* argument) {
       }
     }
 
-    if (!wifi_manager_is_network_ready()) {
+    /* is_network_ready 只表示 CYW43 初始化完成，STA 可能还没关联 AP。
+     * 用它当判据会让第一次 DNS 在无链路时超时，再退避 30 秒才重试。 */
+    if (!wifi_manager_is_connected()) {
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }

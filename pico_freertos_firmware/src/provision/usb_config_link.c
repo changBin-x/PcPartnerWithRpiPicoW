@@ -196,6 +196,24 @@ bool usb_config_link_process_line(const char* line, size_t len,
         "{\"prv\":\"ack\",\"cmd\":\"factory_reset\",\"status\":\"%s\"}",
         ok ? "ok" : "err");
     body_ok = (n > 0 && (size_t)n < body_cap);
+  } else if (strcmp(cmd, "bootsel") == 0) {
+    /* 只登记“请求重启”，真正的重启由任务在应答发完之后执行，避免主机
+     * 还没读到 ack 设备就掉线。 */
+    const bool ok =
+        (cb->on_reboot_bootsel != NULL) ? cb->on_reboot_bootsel() : false;
+    const int n = snprintf(
+        body, body_cap,
+        "{\"prv\":\"%s\",\"cmd\":\"bootsel\",\"status\":\"%s\"}",
+        ok ? "ack" : "err", ok ? "rebooting" : "unsupported");
+    body_ok = (n > 0 && (size_t)n < body_cap);
+  } else if (strcmp(cmd, "wx") == 0) {
+    const bool ok =
+        (cb->on_weather_refresh != NULL) ? cb->on_weather_refresh() : false;
+    const int n = snprintf(
+        body, body_cap,
+        "{\"prv\":\"%s\",\"cmd\":\"wx\",\"status\":\"%s\"}",
+        ok ? "ack" : "err", ok ? "refreshing" : "unsupported");
+    body_ok = (n > 0 && (size_t)n < body_cap);
   } else {
     const int n =
         snprintf(body, body_cap, "{\"prv\":\"err\",\"err\":\"unknown_cmd\"}");
@@ -215,10 +233,12 @@ bool usb_config_link_process_line(const char* line, size_t len,
 #include "FreeRTOS.h"
 #include "cyw43.h"
 #include "heartbeat.h"
+#include "pico/bootrom.h"
 #include "pico/stdlib.h"
 #include "softap_portal.h"
 #include "system_state.h"
 #include "task.h"
+#include "weather_service.h"
 #include "wifi_manager.h"
 
 /** @brief USB CDC 配网任务缓冲区与调度参数常量。 */
@@ -259,6 +279,12 @@ static void usb_send_framed(const char* framed) {
   }
 }
 
+/** @brief USB 指令集版本：2 起新增 bootsel / wx 与信息字段。
+ *
+ * 固件版本号仍沿用 1.5.0，避免把未完成实机验收的改动写成已发布版本；
+ * 上位机改用这个能力位判断“设备是否支持免按键进 BOOTSEL”。 */
+enum { kUsbCommandSetVersion = 2 };
+
 /** @brief 设备端 info 回调：汇总固件版本、MAC、联网状态、主题与 RSSI。 */
 static void dev_on_info(char* out_json, size_t cap) {
   SystemSnapshot snap;
@@ -268,12 +294,30 @@ static void dev_on_info(char* out_json, size_t cap) {
     (void)cyw43_hal_get_mac(CYW43_ITF_STA, mac);
   }
   snprintf(out_json, cap,
-           "{\"prv\":\"info\",\"fw\":\"%s\","
+           "{\"prv\":\"info\",\"fw\":\"%s\",\"cmdset\":%d,"
            "\"mac\":\"%02X%02X%02X%02X%02X%02X\","
-           "\"wifi\":%s,\"th\":%d,\"rssi\":%d}",
-           kFirmwareVersionString, mac[0], mac[1], mac[2], mac[3], mac[4],
-           mac[5], snap.wifi_connected ? "true" : "false", (int)snap.theme_id,
-           wifi_manager_get_rssi());
+           "\"wifi\":%s,\"th\":%d,\"rssi\":%d,"
+           "\"time\":%s,\"wx\":%s,\"wx_stale\":%s,\"wx_err\":\"%s\"}",
+           kFirmwareVersionString, (int)kUsbCommandSetVersion, mac[0], mac[1],
+           mac[2], mac[3], mac[4], mac[5],
+           snap.wifi_connected ? "true" : "false", (int)snap.theme_id,
+           wifi_manager_get_rssi(), snap.clock.time_synced ? "true" : "false",
+           snap.weather.valid ? "true" : "false",
+           snap.weather.is_stale ? "true" : "false",
+           weather_service_last_error());
+}
+
+/** @brief 设备封壳后的刷机入口：登记重启请求，由任务在回完 ack 后执行。 */
+static volatile bool s_reboot_requested = false;
+
+static bool dev_on_reboot_bootsel(void) {
+  s_reboot_requested = true;
+  return true;
+}
+
+/** @brief 立即重试一次自主天气拉取，便于串口现场排查。 */
+static bool dev_on_weather_refresh(void) {
+  return weather_service_request_refresh();
 }
 
 /** @brief 设备端 scan 回调：仅在无线就绪或 SoftAP 激活时触发扫描。 */
@@ -301,6 +345,8 @@ static void usb_config_link_task(void* arg) {
       .on_scan = dev_on_scan,
       .on_set_wifi = dev_on_set_wifi,
       .on_factory_reset = dev_on_factory_reset,
+      .on_reboot_bootsel = dev_on_reboot_bootsel,
+      .on_weather_refresh = dev_on_weather_refresh,
   };
   size_t pos = 0u;
   bool overflow = false;
@@ -318,6 +364,12 @@ static void usb_config_link_task(void* arg) {
           if (usb_config_link_process_line(s_rx_line, pos, &cb, s_resp_buf,
                                            sizeof(s_resp_buf))) {
             usb_send_framed(s_resp_buf);
+            if (s_reboot_requested) {
+              /* ack 已 fflush 到 CDC，留 250ms 让主机读走再跳 ROM，
+               * 否则上位机只能看到“设备已断开”而不知道为何断开。 */
+              vTaskDelay(pdMS_TO_TICKS(250));
+              reset_usb_boot(0, 0); /* 不返回：芯片复位进 BOOTSEL */
+            }
           }
         }
         if (pos > 0u) {

@@ -2,9 +2,11 @@
  * @file weather_service.c
  * @brief Open-Meteo 实况天气（免 API Key）：lwIP raw TCP + mbedTLS 自定义 BIO。
  *
- * 天气源两步查询：先向 ipwho.is 按公网 IP 定位拿经纬度与城市名，再向
+ * 天气源两步查询：先向 api.ip.sb（失败再回退 ipinfo.io）按公网 IP 定位
+ * 拿经纬度与城市名，再向
  * api.open-meteo.com 查该坐标的当前温度与 WMO 天气码。两者均为 HTTPS，
- * 共用一张合并根证书（ISRG Root X2 + GTS Root R4），全程校验证书链。
+ * 共用一张合并根证书（ISRG Root X1/X2 + GTS Root R1/R4 + DigiCert Global
+ * Root G2），全程校验证书链。
  *
  * 传输层说明：工程的 lwipopts.h 关闭了 socket/netconn，因此这里用 raw TCP
  * 建立一个连接，再由 mbedTLS 的 BIO 回调读写。TCP 回调运行在 tcpip 线程，
@@ -378,6 +380,31 @@ bool weather_service_parse_json(const char* json, WeatherData* out) {
   return ok;
 }
 
+/* 解析 "纬度,经度" 文本；ipinfo.io 把坐标放在 loc 字段里。 */
+static bool weather_parse_lat_lon_text(const char* text, double* out_lat,
+                                       double* out_lon) {
+  if (text == NULL) {
+    return false;
+  }
+  char* end = NULL;
+  const double latitude = strtod(text, &end);
+  if (end == text || *end != ',') {
+    return false;
+  }
+  const char* lon_text = end + 1;
+  const double longitude = strtod(lon_text, &end);
+  if (end == lon_text || *end != '\0') {
+    return false;
+  }
+  if (latitude < -90.0 || latitude > 90.0 || longitude < -180.0 ||
+      longitude > 180.0) {
+    return false;
+  }
+  *out_lat = latitude;
+  *out_lon = longitude;
+  return true;
+}
+
 bool weather_service_parse_geo_json(const char* json, double* out_lat,
                                     double* out_lon, char* out_city,
                                     size_t city_size) {
@@ -394,15 +421,33 @@ bool weather_service_parse_geo_json(const char* json, double* out_lat,
 
   bool ok = false;
   const cJSON* success = cJSON_GetObjectItemCaseSensitive(root, "success");
+  /* ipwho.is 用 success 标记请求结果；ipinfo.io 没有这个字段，不能因为
+   * 缺字段就判失败。只有 success 明确为 false 时才拒绝。 */
+  const bool success_ok = !cJSON_IsBool(success) || cJSON_IsTrue(success);
+
+  double latitude = 0.0;
+  double longitude = 0.0;
+  bool has_position = false;
+
+  /* ipwho.is 直接给 latitude/longitude；ipinfo.io 给 "lat,lon" 的 loc。 */
   const cJSON* lat = cJSON_GetObjectItemCaseSensitive(root, "latitude");
   const cJSON* lon = cJSON_GetObjectItemCaseSensitive(root, "longitude");
+  if (cJSON_IsNumber(lat) && cJSON_IsNumber(lon)) {
+    latitude = lat->valuedouble;
+    longitude = lon->valuedouble;
+    has_position = latitude >= -90.0 && latitude <= 90.0 &&
+                   longitude >= -180.0 && longitude <= 180.0;
+  } else {
+    const cJSON* loc = cJSON_GetObjectItemCaseSensitive(root, "loc");
+    if (cJSON_IsString(loc) && loc->valuestring != NULL) {
+      has_position =
+          weather_parse_lat_lon_text(loc->valuestring, &latitude, &longitude);
+    }
+  }
 
-  if (cJSON_IsBool(success) && cJSON_IsTrue(success) && cJSON_IsNumber(lat) &&
-      cJSON_IsNumber(lon) && lat->valuedouble >= -90.0 &&
-      lat->valuedouble <= 90.0 && lon->valuedouble >= -180.0 &&
-      lon->valuedouble <= 180.0) {
-    *out_lat = lat->valuedouble;
-    *out_lon = lon->valuedouble;
+  if (success_ok && has_position) {
+    *out_lat = latitude;
+    *out_lon = longitude;
     const cJSON* city = cJSON_GetObjectItemCaseSensitive(root, "city");
     if (cJSON_IsString(city) && city->valuestring != NULL) {
       weather_copy_trimmed(out_city, city_size, city->valuestring);
@@ -440,8 +485,20 @@ bool weather_service_parse_geo_json(const char* json, double* out_lat,
 #include "wifi_manager.h"
 
 /* 两步查询共用一个 mbedTLS 上下文，SNI 主机名随请求切换。 */
-#define kGeoHost "ipwho.is"
 #define kForecastHost "api.open-meteo.com"
+
+/* IP 定位按顺序尝试的源。api.ip.sb 的 /geoip 直接返回 latitude/longitude
+ * 与 city，作为首选；ipinfo.io 只在它失败时兜底。两者的根证书都已在
+ * weather_root_ca.pem 中。 */
+typedef struct {
+  const char* host;
+  const char* path;
+} WeatherGeoProvider;
+
+static const WeatherGeoProvider kGeoProviders[] = {
+    {"api.ip.sb", "/geoip"},
+    {"ipinfo.io", "/json"},
+};
 static const char* s_request_host = kForecastHost;
 #define kWeatherPort 443
 #define kWeatherRefreshMs (30u * 60u * 1000u)
@@ -449,6 +506,10 @@ static const char* s_request_host = kForecastHost;
 #define kWeatherPushTtlTicks \
   ((uint32_t)((uint64_t)kWeatherPushTtlMs * configTICK_RATE_HZ / 1000u))
 #define kWeatherConnectTimeoutMs 10000u
+/* IP 定位只是“锦上添花”：拿到坐标就用，拿不到就退回默认北京。定位源在
+ * 部分网络下可能被黑洞，若沿用 10 秒连接超时，每次开机都要白等 10 秒，
+ * 还会挤占监督任务的 30 秒窗口，因此单独给一个更短的超时。 */
+#define kWeatherGeoConnectTimeoutMs 4000u
 #define kWeatherTlsWaitMs 5000u
 #define kWeatherRequestBytes 512u
 #define kWeatherResponseBytes 7168u
@@ -482,6 +543,46 @@ static bool s_tls_ready = false;
 static bool s_tls_attempted = false;
 static bool s_started = false;
 
+/* 自主拉取的失败阶段码。设备封在外壳里，串口日志是唯一现场证据，把
+ * “卡在哪一步”压缩成 6 个 ASCII 词，就能通过 USB `{"prv":"info"}` 直接读回，
+ * 不必拆机接调试器。geo 表示天气本身成功、但 IP 定位失败（仍在用默认坐标）。 */
+typedef enum {
+  kWeatherErrorNone = 0,
+  kWeatherErrorInit,
+  kWeatherErrorDns,
+  kWeatherErrorTcp,
+  kWeatherErrorTls,
+  kWeatherErrorHttp,
+  kWeatherErrorJson,
+  kWeatherErrorGeo,
+} WeatherErrorCode;
+
+static volatile int s_error_code = kWeatherErrorNone;
+/* 置位后天气任务跳过退避等待，立刻重试一次；由 USB 诊断指令触发。 */
+static volatile bool s_refresh_requested = false;
+
+/** @brief 把失败阶段码翻译成 USB info 里使用的固定短词。 */
+static const char* weather_error_name(int code) {
+  switch (code) {
+    case kWeatherErrorInit:
+      return "init";
+    case kWeatherErrorDns:
+      return "dns";
+    case kWeatherErrorTcp:
+      return "tcp";
+    case kWeatherErrorTls:
+      return "tls";
+    case kWeatherErrorHttp:
+      return "http";
+    case kWeatherErrorJson:
+      return "json";
+    case kWeatherErrorGeo:
+      return "geo";
+    default:
+      return "none";
+  }
+}
+
 static char s_request[kWeatherRequestBytes];
 static char s_response[kWeatherResponseBytes];
 /* 互斥量保护 s_last_weather、s_has_last_weather、s_push_active、
@@ -492,12 +593,14 @@ static WeatherData s_last_weather;
 static bool s_has_last_weather = false;
 static bool s_push_active = false;
 static uint32_t s_last_push_tick = 0u;
-/* IP 定位结果：查询坐标与城市名。默认北京，定位成功后由 ipwho.is 覆盖。 */
+/* IP 定位结果：查询坐标与城市名。默认北京，定位成功后由定位源覆盖。 */
 static double s_latitude = 39.9042;
 static double s_longitude = 116.4074;
 static char s_dynamic_city[32] = "北京";
 static bool s_ip_loc_done = false;
-static int s_ip_loc_attempts = 0;
+/* 最近一次定位是否失败；天气拉取成功时 s_error_code 会被清成 none，
+ * 这个独立标志让 USB info 仍能报出 geo。 */
+static volatile bool s_geo_failed = false;
 static bool s_last_wifi_ready = false;
 
 static void weather_mutex_init(void) {
@@ -643,14 +746,17 @@ static bool weather_resolve(void) {
     return true;
   }
   if (error != ERR_INPROGRESS) {
+    s_error_code = kWeatherErrorDns;
     weather_log_error("域名解析", (int)error);
     return false;
   }
   if (xSemaphoreTake(s_dns_sem, pdMS_TO_TICKS(kWeatherTlsWaitMs)) != pdTRUE) {
+    s_error_code = kWeatherErrorDns;
     weather_log_error("域名解析超时", -1);
     return false;
   }
   if (!s_dns_done) {
+    s_error_code = kWeatherErrorDns;
     weather_log_error("域名解析", -1);
     return false;
   }
@@ -676,7 +782,7 @@ static void weather_tcp_close(void) {
   UNLOCK_TCPIP_CORE();
 }
 
-static bool weather_tcp_open(void) {
+static bool weather_tcp_open(uint32_t connect_timeout_ms) {
   if (!weather_resolve()) {
     return false;
   }
@@ -707,13 +813,15 @@ static bool weather_tcp_open(void) {
   UNLOCK_TCPIP_CORE();
 
   if (pcb == NULL) {
+    s_error_code = kWeatherErrorTcp;
     weather_log_error("创建 TCP 连接", -1);
     return false;
   }
 
   if (xSemaphoreTake(s_conn.connected_sem,
-                     pdMS_TO_TICKS(kWeatherConnectTimeoutMs)) != pdTRUE ||
+                     pdMS_TO_TICKS(connect_timeout_ms)) != pdTRUE ||
       !s_conn.connected || s_conn.error) {
+    s_error_code = kWeatherErrorTcp;
     weather_log_error("TCP 连接超时", -1);
     weather_tcp_close();
     return false;
@@ -781,11 +889,17 @@ static int weather_tls_send(void* context, const unsigned char* buffer,
   return (int)sent;
 }
 
+/* 握手诊断：记录 TLS 读取次数与等待超时次数，串口据此区分“等数据”
+ * 与“证书验签计算慢”。仅在设备端使用。 */
+static uint32_t s_tls_recv_calls = 0;
+static uint32_t s_tls_recv_timeouts = 0;
+
 static int weather_tls_recv(void* context, unsigned char* buffer, size_t length,
                             uint32_t timeout) {
   WeatherTlsConn* conn = (WeatherTlsConn*)context;
   TickType_t wait =
       timeout == 0 ? pdMS_TO_TICKS(kWeatherTlsWaitMs) : pdMS_TO_TICKS(timeout);
+  ++s_tls_recv_calls;
 
   for (;;) {
     size_t count = weather_ring_read(conn, buffer, length);
@@ -799,6 +913,7 @@ static int weather_tls_recv(void* context, unsigned char* buffer, size_t length,
       return 0;
     }
     if (xSemaphoreTake(conn->rx_sem, wait) != pdTRUE) {
+      ++s_tls_recv_timeouts;
       return MBEDTLS_ERR_SSL_TIMEOUT;
     }
   }
@@ -850,8 +965,8 @@ static bool weather_tls_init(void) {
   error = mbedtls_x509_crt_parse(&s_ca, ca->data, ca->size + 1);
   if (error > 0) {
     printf(
-        "天气证书包中有 %d 张证书解析失败，请检查 mbedtls_project_config.h"
-        "是否缺少对应算法。\n",
+        "天气证书包中有 %d 张证书解析失败：请检查 mbedtls_project_config.h "
+        "是否缺少对应算法（SHA-384 需单独打开 MBEDTLS_SHA384_C）。\n",
         error);
     return false;
   }
@@ -869,6 +984,11 @@ static bool weather_tls_init(void) {
   }
   mbedtls_ssl_conf_authmode(&s_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
   mbedtls_ssl_conf_ca_chain(&s_conf, &s_ca, NULL);
+  /* ECDHE 只提供 P-256：P-384 点乘在 RP2040 上没有硬件加速，会把 TLS
+   * 握手拖到几十秒。证书链里的 P-384 验签仍由配置中的曲线宏支持。 */
+  static const mbedtls_ecp_group_id kEcdheCurves[] = {
+      MBEDTLS_ECP_DP_SECP256R1, MBEDTLS_ECP_DP_NONE};
+  mbedtls_ssl_conf_curves(&s_conf, kEcdheCurves);
   mbedtls_ssl_conf_rng(&s_conf, mbedtls_ctr_drbg_random, &s_drbg);
   mbedtls_ssl_conf_read_timeout(&s_conf, kWeatherTlsWaitMs);
 
@@ -954,17 +1074,17 @@ static bool weather_read_response(size_t* out_length) {
   return true;
 }
 
-static bool weather_send_ip_request(void) {
+static bool weather_send_ip_request(const WeatherGeoProvider* provider) {
   int length =
       snprintf(s_request, sizeof(s_request),
-               "GET / HTTP/1.1\r\n"
-               "Host: " kGeoHost
-               "\r\n"
+               "GET %s HTTP/1.1\r\n"
+               "Host: %s\r\n"
                "User-Agent: Pico-W-Weather/1.0\r\n"
                "Accept: application/json\r\n"
                "Accept-Encoding: identity\r\n"
                "Connection: close\r\n"
-               "\r\n");
+               "\r\n",
+               provider->path, provider->host);
   if (length <= 0 || (size_t)length >= sizeof(s_request)) {
     weather_log_error("构造IP定位请求", -1);
     return false;
@@ -983,13 +1103,13 @@ static bool weather_send_ip_request(void) {
   return true;
 }
 
-static bool weather_fetch_ip_location(void) {
+static bool weather_fetch_geo_provider(const WeatherGeoProvider* provider) {
   int error = mbedtls_ssl_session_reset(&s_ssl);
   if (error != 0) {
     weather_log_error("重置 IP 定位 TLS 会话", error);
     return false;
   }
-  s_request_host = kGeoHost;
+  s_request_host = provider->host;
   error = mbedtls_ssl_set_hostname(&s_ssl, s_request_host);
   if (error != 0) {
     weather_log_error("设置定位 TLS 主机名", error);
@@ -998,7 +1118,7 @@ static bool weather_fetch_ip_location(void) {
   mbedtls_ssl_set_bio(&s_ssl, &s_conn, weather_tls_send, NULL,
                       weather_tls_recv);
 
-  if (!weather_tcp_open()) {
+  if (!weather_tcp_open(kWeatherGeoConnectTimeoutMs)) {
     return false;
   }
 
@@ -1010,7 +1130,7 @@ static bool weather_fetch_ip_location(void) {
   }
   FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
 
-  if (!weather_send_ip_request()) {
+  if (!weather_send_ip_request(provider)) {
     weather_tcp_close();
     return false;
   }
@@ -1031,14 +1151,31 @@ static bool weather_fetch_ip_location(void) {
   body[body_length] = '\0';
 
   char city[32] = {0};
-  if (weather_service_parse_geo_json(body, &s_latitude, &s_longitude, city,
-                                     sizeof(city))) {
-    if (city[0] != '\0') {
-      snprintf(s_dynamic_city, sizeof(s_dynamic_city), "%s", city);
+  if (!weather_service_parse_geo_json(body, &s_latitude, &s_longitude, city,
+                                      sizeof(city))) {
+    return false;
+  }
+  /* 定位源不一定给城市名。此时保留坐标，但城市必须改成“本地”，
+   * 否则会把当地温度标成北京。 */
+  if (city[0] != '\0') {
+    snprintf(s_dynamic_city, sizeof(s_dynamic_city), "%s", city);
+  } else if (strcmp(s_dynamic_city, "北京") == 0) {
+    snprintf(s_dynamic_city, sizeof(s_dynamic_city), "本地");
+  }
+  printf("IP 定位成功（%s）：%.4f, %.4f，城市 %s\n", provider->host,
+         s_latitude, s_longitude, s_dynamic_city);
+  return true;
+}
+
+/* 依次尝试定位源；任一成功即返回。 */
+static bool weather_fetch_ip_location(void) {
+  for (size_t i = 0; i < sizeof(kGeoProviders) / sizeof(kGeoProviders[0]);
+       ++i) {
+    FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
+    if (weather_fetch_geo_provider(&kGeoProviders[i])) {
+      return true;
     }
-    printf("IP 定位成功：%.4f, %.4f，城市 %s\n", s_latitude, s_longitude,
-           s_dynamic_city);
-    return true;
+    printf("IP 定位源 %s 失败。\n", kGeoProviders[i].host);
   }
   return false;
 }
@@ -1061,26 +1198,33 @@ static void weather_mark_stale(void) {
 }
 
 static int weather_fetch_once(void) {
+  const TickType_t started = xTaskGetTickCount();
+  s_tls_recv_calls = 0;
+  s_tls_recv_timeouts = 0;
   int error = mbedtls_ssl_session_reset(&s_ssl);
   if (error != 0) {
+    s_error_code = kWeatherErrorTls;
     weather_log_error("重置 TLS 会话", error);
     return -1;
   }
   s_request_host = kForecastHost;
   error = mbedtls_ssl_set_hostname(&s_ssl, s_request_host);
   if (error != 0) {
+    s_error_code = kWeatherErrorTls;
     weather_log_error("设置天气 TLS 主机名", error);
     return -1;
   }
   mbedtls_ssl_set_bio(&s_ssl, &s_conn, weather_tls_send, NULL,
                       weather_tls_recv);
 
-  if (!weather_tcp_open()) {
+  if (!weather_tcp_open(kWeatherConnectTimeoutMs)) {
     return -1;
   }
+  const TickType_t connected_at = xTaskGetTickCount();
 
   error = mbedtls_ssl_handshake(&s_ssl);
   if (error != 0) {
+    s_error_code = kWeatherErrorTls;
     /* 证书链/主机名校验失败与普通握手失败分开打，串口才能定位。 */
     uint32_t verify_result = mbedtls_ssl_get_verify_result(&s_ssl);
     if (verify_result != 0 && verify_result != 0xFFFFFFFFu) {
@@ -1092,20 +1236,25 @@ static int weather_fetch_once(void) {
     return -1;
   }
   FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
+  const TickType_t handshaked_at = xTaskGetTickCount();
 
   if (!weather_send_request()) {
+    s_error_code = kWeatherErrorHttp;
     weather_tcp_close();
     return -1;
   }
 
   size_t response_length = 0;
   if (!weather_read_response(&response_length)) {
+    s_error_code = kWeatherErrorHttp;
     weather_tcp_close();
     return -1;
   }
+  const TickType_t responded_at = xTaskGetTickCount();
   weather_tcp_close();
   FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
   if (response_length == 0) {
+    s_error_code = kWeatherErrorHttp;
     weather_log_error("读取 HTTPS 响应", -1);
     return -1;
   }
@@ -1114,6 +1263,7 @@ static int weather_fetch_once(void) {
   char* body = (char*)weather_service_http_body(s_response, response_length,
                                                 &body_length);
   if (body == NULL || body_length == 0) {
+    s_error_code = kWeatherErrorHttp;
     weather_log_error("解析 HTTP 响应", -1);
     weather_tcp_close();
     return -1;
@@ -1122,6 +1272,7 @@ static int weather_fetch_once(void) {
 
   WeatherData weather;
   if (!weather_service_parse_json(body, &weather)) {
+    s_error_code = kWeatherErrorJson;
     weather_log_error("解析天气 JSON", -1);
     weather_tcp_close();
     return -1;
@@ -1129,6 +1280,7 @@ static int weather_fetch_once(void) {
 
   /* 城市名来自 IP 定位阶段，Open-Meteo 响应本身不含城市字段。 */
   snprintf(weather.city, sizeof(weather.city), "%s", s_dynamic_city);
+  s_error_code = kWeatherErrorNone;
 
   bool committed = false;
   weather_lock();
@@ -1139,6 +1291,13 @@ static int weather_fetch_once(void) {
     committed = true;
   }
   weather_unlock();
+  /* 三段耗时是现场判断“慢在 DNS/TCP、TLS 握手还是响应”的唯一依据。 */
+  printf("天气阶段耗时：连接 %u ms，握手 %u ms，请求+响应 %u ms；"
+         "TLS 读取 %u 次，等待超时 %u 次。\n",
+         (unsigned)pdTICKS_TO_MS(connected_at - started),
+         (unsigned)pdTICKS_TO_MS(handshaked_at - connected_at),
+         (unsigned)pdTICKS_TO_MS(responded_at - handshaked_at),
+         (unsigned)s_tls_recv_calls, (unsigned)s_tls_recv_timeouts);
   if (committed) {
     printf("天气更新：%s %s %d℃。\n", weather.city, weather.weather,
            weather.temperature);
@@ -1207,6 +1366,11 @@ static void weather_task(void* argument) {
    * 的（还有别的模块正在申请内存），所以退避重试，而不是永久关闭天气，
    * 更不能让任务直接消失——那会拖垮监督任务。等待期间照常签到。 */
   while (!weather_tls_init()) {
+    /* 初始化阶段失败不会走到任何 fetch 分支，必须单独打码并带上剩余堆：
+     * 证书解析、DRBG 与 ssl_setup 失败都表现为这里反复重试。 */
+    s_error_code = kWeatherErrorInit;
+    printf("天气 TLS 初始化失败，剩余堆 %u 字节。\n",
+           (unsigned)xPortGetFreeHeapSize());
     if (!weather_service_is_push_fresh((uint32_t)xTaskGetTickCount())) {
       weather_mark_stale();
     }
@@ -1219,7 +1383,9 @@ static void weather_task(void* argument) {
     printf("天气模块初始化重试中。\n");
   }
 
-  static const uint32_t kRetryDelaysMs[] = {60000u, 300000u, 900000u, 1800000u};
+  /* 失败退避上限 10 分钟。Open-Meteo 免费接口的偶发失败（证书链轮换、DNS
+   * 抖动）通常几分钟内自愈；退到 30 分钟会让用户以为“永远同步不上”。 */
+  static const uint32_t kRetryDelaysMs[] = {60000u, 300000u, 600000u, 600000u};
   TickType_t next_attempt = 0;
   uint32_t retry_index = 0;
 
@@ -1227,7 +1393,10 @@ static void weather_task(void* argument) {
     FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
     weather_service_check_push_stale(
         (uint32_t)pdTICKS_TO_MS(xTaskGetTickCount()));
-    bool net_ready = wifi_manager_is_network_ready();
+    /* 必须用 is_connected 而不是 is_network_ready：后者在 CYW43 初始化
+     * 完成时就为真，此时 STA 还没关联上 AP，DNS/TCP 必然失败并把首次
+     * 天气拉取推进 60 秒退避。 */
+    bool net_ready = wifi_manager_is_connected();
     if (!net_ready || !mbedtls_time_source_is_valid()) {
       s_last_wifi_ready = false;
       vTaskDelay(pdMS_TO_TICKS(5000));
@@ -1236,12 +1405,18 @@ static void weather_task(void* argument) {
 
     TickType_t now = xTaskGetTickCount();
 
-    /* 新的 Wi-Fi 连接建立：重置 IP 定位尝试以支持漫游重定，但保留 LKG 有效定位 */
+    /* 新的 Wi-Fi 连接建立：重新定位以支持漫游换网，但保留 LKG 有效天气。 */
     if (!s_last_wifi_ready) {
       s_last_wifi_ready = true;
       s_ip_loc_done = false;
-      s_ip_loc_attempts = 0;
       next_attempt = now;
+    }
+
+    /* 诊断指令要求立即重试：跳过退避，但保留已缓存的 LKG 天气。 */
+    if (s_refresh_requested) {
+      s_refresh_requested = false;
+      next_attempt = now;
+      retry_index = 0;
     }
 
     if (weather_service_is_push_fresh((uint32_t)now)) {
@@ -1254,12 +1429,12 @@ static void weather_task(void* argument) {
       continue;
     }
 
-    /* 首次或漫游后按公网 IP 自动定位经纬度与城市（上限 3 次）。
-     * 定位失败时沿用默认北京坐标，天气查询仍可正常工作。 */
-    if (!s_ip_loc_done && s_ip_loc_attempts < 3) {
+    /* 每次天气刷新都重试定位，直到成功。定位服务可能在上电时短暂不可用，
+     * 原来“失败 3 次就永久放弃”会让设备整个运行期都显示默认北京。 */
+    if (!s_ip_loc_done) {
       FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
-      ++s_ip_loc_attempts;
-      if (weather_fetch_ip_location()) {
+      s_geo_failed = !weather_fetch_ip_location();
+      if (!s_geo_failed) {
         s_ip_loc_done = true;
       }
     }
@@ -1333,6 +1508,23 @@ bool weather_service_start(void) {
   return true;
 }
 
+const char* weather_service_last_error(void) {
+  /* 天气拉取成功会把 s_error_code 清成 none；此时若定位失败，仍要把
+   * geo 报出来，否则现场只能看到“天气正常”，却不知道城市一直是默认值。 */
+  if (s_error_code == kWeatherErrorNone && s_geo_failed) {
+    return "geo";
+  }
+  return weather_error_name(s_error_code);
+}
+
+bool weather_service_request_refresh(void) {
+  if (!s_started) {
+    return false;
+  }
+  s_refresh_requested = true;
+  return true;
+}
+
 #else /* PICO_ON_DEVICE */
 
 static void weather_commit_push(const WeatherData* data) {
@@ -1340,6 +1532,10 @@ static void weather_commit_push(const WeatherData* data) {
 }
 
 bool weather_service_start(void) { return false; }
+
+const char* weather_service_last_error(void) { return "none"; }
+
+bool weather_service_request_refresh(void) { return false; }
 
 bool weather_service_is_push_fresh(uint32_t now_ticks) {
   (void)now_ticks;

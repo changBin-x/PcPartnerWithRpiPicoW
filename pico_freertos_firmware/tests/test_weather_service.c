@@ -94,7 +94,7 @@ int main(void) {
   assert(!weather_service_parse_json("not json", &data));
   assert(data.temperature == 7);
 
-  /* IP 定位解析测试（ipwho.is） */
+  /* IP 定位解析测试（ipwho.is 兼容格式） */
   double lat = 0.0;
   double lon = 0.0;
   char city[32] = {0};
@@ -119,6 +119,31 @@ int main(void) {
   assert(!weather_service_parse_geo_json(NULL, &lat, &lon, city, sizeof(city)));
   assert(!weather_service_parse_geo_json("not json", &lat, &lon, city,
                                          sizeof(city)));
+
+  /* ipinfo.io 定位格式：坐标在 "纬度,经度" 的 loc 字段，没有 success。 */
+  lat = 0.0;
+  lon = 0.0;
+  city[0] = '\0';
+  assert(weather_service_parse_geo_json(
+      "{\"city\":\"Hangzhou\",\"loc\":\"30.2936,120.1614\"}", &lat, &lon,
+      city, sizeof(city)));
+  assert(lat > 30.29 && lat < 30.30);
+  assert(lon > 120.16 && lon < 120.17);
+  assert(strcmp(city, "Hangzhou") == 0);
+
+  /* loc 缺分隔符、非数字、越界时必须拒绝，且不修改输出。 */
+  lat = 1.0;
+  lon = 2.0;
+  assert(!weather_service_parse_geo_json("{\"loc\":\"30.2936\"}",
+                                         &lat, &lon, city, sizeof(city)));
+  assert(lat == 1.0 && lon == 2.0);
+  assert(!weather_service_parse_geo_json("{\"loc\":\"30.2936,abc\"}",
+                                         &lat, &lon, city, sizeof(city)));
+  assert(!weather_service_parse_geo_json("{\"loc\":\"91,120.1\"}",
+                                         &lat, &lon, city, sizeof(city)));
+  assert(!weather_service_parse_geo_json("{\"loc\":\"30.29,181\"}",
+                                         &lat, &lon, city, sizeof(city)));
+  assert(lat == 1.0 && lon == 2.0);
 
   /* 城市名超长多字节 UTF-8 截断测试：截断在 32 字节边界内不得撕裂字符 */
   city[0] = '\0';

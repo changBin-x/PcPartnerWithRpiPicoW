@@ -52,14 +52,14 @@ static void test_certificates(void) {
   assert(weather->size > sizeof(kBegin));
   assert(memcmp(weather->data, kBegin, sizeof(kBegin) - 1) == 0);
   assert(weather->data[weather->size] == '\0');
-  /* 天气根证书含两张 PEM（ISRG Root X2 + GTS Root R4）。 */
+  /* 天气根证书含五张 PEM：ISRG Root X1/X2、GTS Root R1/R4、DigiCert G2。 */
   size_t pem_count = 0;
   for (size_t i = 0; i + sizeof(kBegin) - 1 <= weather->size; ++i) {
     if (memcmp(weather->data + i, kBegin, sizeof(kBegin) - 1) == 0) {
       ++pem_count;
     }
   }
-  assert(pem_count == 2);
+  assert(pem_count == 5);
   printf("PASS: 根证书 amap=%zu 字节 hko=%zu 字节 weather=%zu 字节(%zu 张)\n",
          amap->size, hko->size, weather->size, pem_count);
 }

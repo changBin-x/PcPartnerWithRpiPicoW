@@ -5,7 +5,7 @@
 固件当前具备以下能力：
 
 - **NOVA 01 单主题**：纯黑底、深炭圆角卡片与霓虹青紫强调色；短按 `GP15` 刷新主题状态，约 5 秒去抖后写入 Flash（Sector 511）。
-- **双通道天气**：桌面伴侣经 UDP 推送 Open-Meteo 实况（免 Key），或由固件通过 ipwho.is + Open-Meteo 免 Key 自主拉取。
+- **双通道天气**：桌面伴侣经 UDP 推送 Open-Meteo 实况（免 Key），或由固件通过 api.ip.sb（失败回退 ipinfo.io）定位 + Open-Meteo 免 Key 自主拉取。
 - **免重烧配网**：通过 USB CDC `@PRV` 通道或 SoftAP 热点写入 Wi-Fi 凭据，保存在 Flash Sector 510（`0x101FE000`）。
 
 ## 当前界面
@@ -22,7 +22,7 @@
 | --- | --- |
 | 固件版本 | `1.5.0`，Pico W（RP2040）+ FreeRTOS SMP 双核 |
 | 界面主题 | NOVA 01（编号 `0`，固件内唯一主题） |
-| 天气 | 桌面伴侣推送 Open-Meteo + 固件通过 ipwho.is + Open-Meteo 免 Key 自主拉取，双通道 |
+| 天气 | 桌面伴侣推送 Open-Meteo + 固件通过 api.ip.sb（回退 ipinfo.io）定位 + Open-Meteo 免 Key 自主拉取，双通道 |
 | 配网 | USB CDC `@PRV` 与 SoftAP 门户，凭据写入 Sector 510（`0x101FE000`） |
 | 宿主测试 | 21/21 通过（WSL + CMake + CTest，约 0.5–0.7 s） |
 | 实机核验 | 已完成交叉编译、BOOTSEL 烧录与主要链路实测；24 小时压测与 SoftAP 网页实点待验收 |
@@ -49,7 +49,7 @@ Pico W 的无线模块是 CYW43439。pico-sdk 提供了开箱即用的 `pico_cyw
 - **USB CDC 配网通道（`usb_config_link`）**：按行收发 JSON，应答统一带 `@PRV:` 前缀，支持 `info`、`scan`、`set_wifi`、`factory_reset`。
 - **UDP 8765 双通道监听（`udp_listener`）**：两段式分流，指标包交给 `metrics_parser`，SoftAP 配网包交给门户，CTL 控制包（`theme`／`wx`／`probe`）交给 `udp_control`。
 - **心跳回传（`heartbeat`）**：从合法 CTL 报文的源地址学习上位机，每 10 秒单播一条 HBEAT；收到 `probe` 立即回传，实现零配置探活。
-- **时间与服务**：`ntp_service` 对时并推进软时钟，`weather_service` 先向 ipwho.is 定位、再走 TLS 从 Open-Meteo 拉取天气（免 Key），`lunar_service` 以随固件打包的 HKO 表复核农历。
+- **时间与服务**：`ntp_service` 对时并推进软时钟，`weather_service` 先向 api.ip.sb（失败回退 ipinfo.io）定位、再走 TLS 从 Open-Meteo 拉取天气（免 Key），`lunar_service` 以随固件打包的 HKO 表复核农历。
 - **监督（`supervisor`）**：每秒检查 Wi-Fi、UDP、NTP、天气、UI 与双核心跳共 7 个槽位，全部健康才喂狗，硬件看门狗超时 8000 ms。
 
 ### Core 1：渲染与按键
@@ -202,7 +202,7 @@ export FREERTOS_KERNEL_PATH="$HOME/pico-toolchain/FreeRTOS-Kernel"
 
 - **USB CDC**：设备以 USB 串口枚举，桌面伴侣发送 `{"prv":"info"}` 之类的单行 JSON，设备以 `@PRV:` 开头的单行 JSON 应答。
 - **SoftAP**：长按 `GP15` 3 秒进入热点配网，网页端用 6 位配对码校验身份；试连失败会回滚旧凭据，不会把设备锁在离线状态。
-- **天气**：固件通过 ipwho.is + Open-Meteo 免 Key 自主拉取；桌面伴侣也可用 Open-Meteo 取数后以 `wx` 控制包推送，两者都不需要天气 Key。
+- **天气**：固件通过 api.ip.sb（回退 ipinfo.io）定位 + Open-Meteo 免 Key 自主拉取；桌面伴侣也可用 Open-Meteo 取数后以 `wx` 控制包推送，两者都不需要天气 Key。
 
 > RP2040 外挂的 QSPI Flash 没有片上加密熔丝，Sector 510 可通过 BOOTSEL 物理读出。请仅在可信环境中部署设备，不要把设备连同敏感网络凭据交给不可信的人。
 
@@ -222,7 +222,7 @@ PASSWORD = "口令"
 python3 ../tools/sync_secrets.py
 ```
 
-未配置时的降级行为：SSID 为空 → 设备进入 SoftAP 配网模式，其余任务照常运行。天气由固件自主通过 ipwho.is + Open-Meteo 免 Key 拉取，无需配置天气密钥。
+未配置时的降级行为：SSID 为空 → 设备进入 SoftAP 配网模式，其余任务照常运行。天气由固件自主通过 api.ip.sb（回退 ipinfo.io）定位 + Open-Meteo 免 Key 拉取，无需配置天气密钥。
 
 > 不要打开、回显、截图或提交 `firmware_secrets.h` 与 `pico/*_secrets.py`。排查配置问题时，只确认文件是否存在、字段是否有效。
 
@@ -240,7 +240,73 @@ cd pico_freertos_firmware
 - `build/pico_status_screen.uf2`：直接拖进 BOOTSEL 模式下的 `RPI-RP2` 磁盘。
 - `build/pico_status_screen.elf`、`.bin`、`.map`：调试与体积分析用。
 
-按住 BOOTSEL 上电，或用 `picotool reboot -f -u` 进入 BOOTSEL，随后把 `.uf2` 拖到 `RPI-RP2` 磁盘。**注意**：C 固件会覆盖 MicroPython 解释器；想回到 MicroPython，请使用 `archive/micropython` 分支与 `micropython-final` 标签中的归档说明重新烧录。
+按住 BOOTSEL 上电即可进入 `RPI-RP2` 磁盘，随后把 `.uf2` 拖进去。**注意**：C 固件会覆盖 MicroPython 解释器；想回到 MicroPython，请使用 `archive/micropython` 分支与 `micropython-final` 标签中的归档说明重新烧录。
+
+### 封闭外壳内升级（无需 BOOTSEL 按键）
+
+设备装进 3D 打印外壳后按键与 BOOTSEL 都被包在里面。pico-sdk 2.3.1 的
+`pico_stdio_usb` **不提供** 1200 bps touch 复位，也不提供 vendor reset 接口，
+所以 `picotool reboot -u` 对运行中的应用无效；本版本固件因此内置了一条
+USB 指令，用软件把自己送进 ROM 的 UF2 模式：
+
+```text
+{"prv":"bootsel"}   →  {"prv":"ack","cmd":"bootsel","status":"rebooting"}
+```
+
+升级流程（`tools/flash_pico.py` 已把三步串起来）：
+
+```bash
+cd pico_freertos_firmware && ./build.sh
+python ../tools/verify_device.py         # 升级前自检：工具链 / 串口 / GPU / 证书链
+python ../tools/flash_pico.py            # 自动找串口 → bootsel → 拷 UF2 → 回读版本
+python ../tools/flash_pico.py --info     # 只看状态（含天气失败原因）
+python ../tools/flash_pico.py --wx       # 触发一次天气立即重试
+python ../tools/flash_pico.py --wx --log 80  # 触发重试并抓串口原文（含失败阶段）
+```
+
+脚本按 Raspberry Pi 的 USB VID（`0x2E8A`）自动识别串口，按 `INFO_UF2.TXT`
+识别 `RPI-RP2` 磁盘，因此 Windows / Linux / macOS 都能用（需要 `pyserial`，
+已列在 `requirements-host.txt`）。
+
+固件版本号仍是 `1.5.0`，新能力用 `info.cmdset` 标识（本版为 `2`）。`cmdset`
+缺失或小于 2 表示设备还跑着旧固件——`flash_pico.py` 与 `verify_device.py`
+都据此判断，不必靠版本号猜。
+
+> **首次升级是唯一例外**：`bootsel` 指令本身要靠新固件才能生效。外壳后盖只有
+> 2 颗 `M2.5 × 8 mm` 自攻丝；拧下后盖后把 Pico 沿底轨滑出一段（屏幕与按键的
+> 杜邦线不用拔），按住 BOOTSEL 插 USB 烧录一次即可。此后所有升级都只需要一根
+> USB 线。若希望以后连开盖都免了，可在后盖 BOOTSEL 位置钻一个 `Φ2 mm` 通孔，
+> 用回形针顶住上电。
+
+### USB CDC 指令一览
+
+| 指令 | 应答 | 用途 |
+| --- | --- | --- |
+| `{"prv":"info"}` | `{"prv":"info","fw","cmdset","mac","wifi","th","rssi","time","wx","wx_stale","wx_err"}` | 版本、能力位、联网、时间与天气状态 |
+| `{"prv":"scan"}` | `{"prv":"scan_res","aps":[...]}` | 扫描 2.4 GHz 热点 |
+| `{"prv":"set_wifi","ssid","psk"}` | `{"prv":"ack","cmd":"set_wifi","status":"connecting"}` | 写入凭据并试连 |
+| `{"prv":"factory_reset"}` | `{"prv":"ack","cmd":"factory_reset","status":"ok"}` | 擦除凭据并回到配网 |
+| `{"prv":"bootsel"}` | `{"prv":"ack","cmd":"bootsel","status":"rebooting"}` | 重启进 UF2 烧录模式 |
+| `{"prv":"wx"}` | `{"prv":"ack","cmd":"wx","status":"refreshing"}` | 跳过退避，立即重拉天气 |
+
+`wx_err` 是自主拉取失败阶段的短码：`none`／`init`／`dns`／`tcp`／`tls`／
+`http`／`json`／`geo`。`init` 表示 TLS 上下文还没建起来（证书解析、DRBG
+或内存），此时设备只会在串口打印「天气 TLS 初始化失败，剩余堆 … 字节」；
+`geo` 表示天气本身已拉取成功，但 IP 定位失败、设备仍在用默认北京坐标。
+天气长时间显示「正在联网同步...」时，先读这一项，再对照串口里
+`天气XXX失败：...` 的完整错误，就能区分是初始化、DNS、TCP、证书链、
+JSON 解析还是定位。
+
+怀疑证书链时，先在主机上跑同一份信任锚的握手，不必烧录：
+
+```bash
+python ../tools/check_weather_tls.py
+```
+
+它会分别用 `assets/weather_root_ca.pem` 和系统证书库连接
+`api.open-meteo.com`、`api.ip.sb` 与 `ipinfo.io`：固件包失败、系统库通过，
+就说明是信任锚不足（把对端链的根证书补进 PEM 即可）；两边都失败则是本机
+网络问题。注意主机可能走代理，设备的实际可达性以现场串口日志为准。
 
 ### Windows + Ninja 构建要点
 
@@ -354,7 +420,7 @@ pico_freertos_firmware/
 ├── assets/                      字模、农历表与根证书（只读，构建时嵌入）
 │   ├── font_cn.bin              中文字模
 │   ├── lunar_table.bin          1901–2100 年农历表
-│   ├── weather_root_ca.pem      天气 HTTPS 根证书（ISRG Root X2 + GTS Root R4）
+│   ├── weather_root_ca.pem      天气 HTTPS 根证书（ISRG X1/X2、GTS R1/R4、DigiCert G2）
 │   └── hko_root_ca.pem          香港天文台根证书
 ├── images/                      README 界面图（宿主渲染，4× 放大）
 ├── include/                     对外契约头文件（系统快照、主题、配网、协议）
@@ -450,7 +516,8 @@ python3 tools/verify_udp_end_to_end.py
 ## 已知限制
 
 1. **RP2040 没有 RTC**。断网时无法得到真实时间，时钟页会停在 `--:--:--` 与「时间同步中」；这不是缺陷，是硬件限制。
-2. **城市定位**。固件按公网 IP 通过 ipwho.is 自动定位城市，定位结果与实际位置不符时天气内容会显示别的城市。
+2. **城市定位**。固件按公网 IP 依次尝试 api.ip.sb 与 ipinfo.io 自动定位城市；两者都失败时回退默认北京坐标，此时 `wx_err` 报 `geo`。定位结果与实际位置不符时天气内容会显示别的城市。
 3. **证书校验依赖时间**。`mbedtls_time_source_is_valid()` 为假时固件不会发起 HTTPS 请求——1970 年的时间会让所有证书判为「尚未生效」。因此天气 HTTPS 校验证书链，仍需等 NTP 时间就绪后才会开始刷新。
 4. **Flash 凭据可物理读出**。Sector 510 没有硬件加密保护，请把设备部署在可信环境中。
 5. **实机结论的边界**。上表的实机记录覆盖主要交互链路，但不等同于整机验收；24 小时压测与 SoftAP 网页实点完成前，不要把「长期稳定」当作既成事实。
+6. **mbedTLS 裁剪必须显式开 SHA-384**。3.6 起 SHA-384 是独立模块，`MBEDTLS_SHA512_C` 不会带出 `MBEDTLS_SHA384_C`；缺它时所有 SHA-384 证书解析失败，天气会永久卡在初始化重试（实测证书包 3/5 张失败）。详见 `include/mbedtls_project_config.h` 的注释。

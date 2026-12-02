@@ -19,6 +19,11 @@ typedef struct {
   bool (*on_set_wifi)(const char* ssid, const char* psk);
   /** @brief 执行恢复出厂设置（仅 USB 通道允许）；返回是否成功。 */
   bool (*on_factory_reset)(void);
+  /** @brief 请求重启进入 ROM BOOTSEL（UF2 烧录）模式；返回是否受理。
+   *  设备封在外壳内时，这是唯一无需拆机、无需按 BOOTSEL 键的刷机入口。 */
+  bool (*on_reboot_bootsel)(void);
+  /** @brief 请求立刻重试一次自主天气拉取；返回是否受理。 */
+  bool (*on_weather_refresh)(void);
 } UsbConfigCallbacks;
 
 /**

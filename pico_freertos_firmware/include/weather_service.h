@@ -16,8 +16,10 @@
  * 不依赖任何 API Key。 */
 bool weather_service_start(void);
 
-/* 解析 ipwho.is 定位 JSON（纯函数，便于测试）。
+/* 解析 IP 定位 JSON（纯函数，便于测试）。
  *
+ * 兼容 api.ip.sb 的 latitude/longitude、ipinfo.io 的 loc（"纬度,经度"）
+ * 以及 ipwho.is 的 success+latitude/longitude 三种格式。
  * 成功提取合法经纬度时返回 true，写入 out_lat/out_lon；若含 city 字段则
  * 一并写入 out_city。失败返回 false 且不修改经纬度。 */
 bool weather_service_parse_geo_json(const char* json, double* out_lat,
@@ -48,5 +50,14 @@ bool weather_service_is_push_fresh(uint32_t now_ticks);
 
 /* 检查主机推送天气是否超过 90 分钟未更新；超时则将天气标记为过期缓存。 */
 void weather_service_check_push_stale(uint32_t now_ms);
+
+/* 返回最近一次自主拉取的失败阶段短码（"none"/"init"/"dns"/"tcp"/"tls"/
+ * "http"/"json"/"geo"）。其中 "geo" 表示天气本身拉取成功、但 IP 定位失败，
+ * 设备仍在用默认北京坐标。宿主机桩恒返回 "none"。该字符串用于 USB @PRV
+ * info 诊断，静态存储，调用方不得释放。 */
+const char* weather_service_last_error(void);
+
+/* 请求天气任务跳过退避、立即重试一次；任务未启动时返回 false。 */
+bool weather_service_request_refresh(void);
 
 #endif /* PICO_FREERTOS_FIRMWARE_INCLUDE_WEATHER_SERVICE_H_ */

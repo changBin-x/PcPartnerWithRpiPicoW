@@ -47,9 +47,14 @@
 #define MBEDTLS_SSL_SERVER_NAME_INDICATION
 
 /* 收发缓冲直接嵌入 ssl_context，是本模块最大的两块固定内存。响应体只有
- * 一两百字节的 JSON，2048 字节的发送缓冲已经足够放完整个请求头。 */
+ * 一两百字节的 JSON，2048 字节的发送缓冲已经足够放完整个请求头。
+ *
+ * 接收缓冲不能再按“响应体很小”来估：TLS 握手时服务器会把整条证书链塞进
+ * Certificate 消息，两张证书约 3KB，带上交叉签名的根证书可到 4.5KB。原来
+ * 的 4096 在这种链上会以 MBEDTLS_ERR_SSL_BUFFER_TOO_SMALL 握手失败，表现
+ * 与证书不受信任完全一样。6144 覆盖常见的 2~3 张链，只多占 2KB SRAM。 */
 #define MBEDTLS_SSL_OUT_CONTENT_LEN 2048
-#define MBEDTLS_SSL_IN_CONTENT_LEN 4096
+#define MBEDTLS_SSL_IN_CONTENT_LEN 6144
 
 /* ------------------------------------------------------------------ */
 /* 密钥交换：高德证书链使用 ECDSA/RSA 签名，两者都要支持。 */
@@ -61,6 +66,10 @@
 #define MBEDTLS_ECP_C
 #define MBEDTLS_ECP_DP_SECP256R1_ENABLED
 #define MBEDTLS_ECP_DP_SECP384R1_ENABLED
+/* NIST 曲线的快速模约减。mbedTLS 默认配置里是开的，但本工程完全自定义
+ * 裁剪配置、不 include 默认头，必须显式打开；否则 P-256/P-384 的点乘与
+ * 验签在 RP2040 上会慢数倍（实测 TLS 握手 27 秒）。 */
+#define MBEDTLS_ECP_NIST_OPTIM
 
 /* ------------------------------------------------------------------ */
 /* 对称算法 */
@@ -86,6 +95,15 @@
 #define MBEDTLS_SHA224_C
 #define MBEDTLS_SHA256_C
 #define MBEDTLS_SHA512_C
+/* mbedTLS 3.6 把 SHA-384 从 SHA-512 里拆成了独立模块（sha384.c），
+ * MBEDTLS_SHA512_C 不再隐含 MBEDTLS_SHA384_C。缺了它，
+ * config_adjust_legacy_crypto.h 不会定义 MBEDTLS_MD_CAN_SHA384，
+ * oid.c 里 ecdsa-with-SHA384 / sha384WithRSAEncryption 两个签名算法就不会
+ * 注册，所有 SHA-384 签名的证书都会在 mbedtls_x509_crt_parse() 里失败。
+ * 实测后果：天气根证书包 5 张里正好 3 张报解析失败（ISRG X2、GTS R4、
+ * GTS R1），初始化返回“部分失败”后天气任务永远卡在重试循环。
+ * 两个模块都开，SHA-384 才能用。 */
+#define MBEDTLS_SHA384_C
 #define MBEDTLS_SHA256_SMALLER
 
 /* ------------------------------------------------------------------ */
@@ -103,6 +121,11 @@
 #define MBEDTLS_PK_PARSE_C
 #define MBEDTLS_RSA_C
 #define MBEDTLS_PKCS1_V15
+/* RSA-PSS（RSASSA-PSS）签名验证。公网 CA 近两年开始把叶子证书与中间证书
+ * 换成 PSS 签名，只保留 PKCS#1 v1.5 时这类证书会在
+ * mbedtls_x509_crt_verify() 里报“签名算法不支持”，表现为握手阶段直接失败。
+ * 该宏只增加验签分支，约 2KB Flash，不改变已有 v1.5 路径。 */
+#define MBEDTLS_PKCS1_V21
 
 /* ------------------------------------------------------------------ */
 /* 随机数生成器（TLS 的 nonce / 密钥材料都由它产出） */
