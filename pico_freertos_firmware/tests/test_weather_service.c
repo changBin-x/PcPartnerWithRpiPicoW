@@ -168,6 +168,40 @@ int main(void) {
     assert(!weather_service_text_is_chinese(broken));
   }
 
+  /* 离线城市表：坐标 -> 中文简称。表格式与 tools/gen_city_table.py 一致，
+   * 这里只放宁波与北京两条，验证查找、阈值与损坏数据的处理。 */
+  {
+    static const uint8_t city_table[] = {
+        0x43, 0x54, 0x59, 0x31, 0x02, 0x00, 0x2D, 0x8F, 0x04, 0x00, 0x19, 0x8C,
+        0x12, 0x00, 0x06, 0xE5, 0xAE, 0x81, 0xE6, 0xB3, 0xA2, 0xC2, 0x16, 0x06,
+        0x00, 0x2A, 0xC3, 0x11, 0x00, 0x06, 0xE5, 0x8C, 0x97, 0xE4, 0xBA, 0xAC,
+    };
+    char matched[32];
+
+    assert(weather_service_lookup_city(city_table, sizeof(city_table), 29.8797,
+                                       121.5513, matched, sizeof(matched)));
+    assert(strcmp(matched, "宁波") == 0);
+
+    assert(weather_service_lookup_city(city_table, sizeof(city_table), 39.95,
+                                       116.35, matched, sizeof(matched)));
+    assert(strcmp(matched, "北京") == 0);
+
+    /* 太平洋中部：最近城市也远超 1.5° 阈值，必须不命中。 */
+    assert(!weather_service_lookup_city(city_table, sizeof(city_table), 0.0,
+                                        160.0, matched, sizeof(matched)));
+    assert(matched[0] == '\0');
+
+    /* 魔数错误、截断、非法坐标都要拒绝。 */
+    assert(!weather_service_lookup_city(city_table, 5, 29.8797, 121.5513,
+                                        matched, sizeof(matched)));
+    assert(!weather_service_lookup_city(city_table, 12, 29.8797, 121.5513,
+                                        matched, sizeof(matched)));
+    assert(!weather_service_lookup_city(NULL, sizeof(city_table), 29.8797,
+                                        121.5513, matched, sizeof(matched)));
+    assert(!weather_service_lookup_city(city_table, sizeof(city_table), 200.0,
+                                        121.5513, matched, sizeof(matched)));
+  }
+
   /* status 非 0、缺坐标、越界都要拒绝，且不修改输出。 */
   lat = 1.0;
   lon = 2.0;

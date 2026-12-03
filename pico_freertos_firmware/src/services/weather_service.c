@@ -19,6 +19,7 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 
 #include "cJSON.h"
@@ -304,6 +305,101 @@ bool weather_service_text_is_chinese(const char* text) {
     }
   }
   return false;
+}
+
+/* 离线城市表魔数，与 tools/gen_city_table.py 的写出格式一一对应。 */
+#define kCityTableMagic0 'C'
+#define kCityTableMagic1 'T'
+#define kCityTableMagic2 'Y'
+#define kCityTableMagic3 '1'
+/* 记录头长度：lat/lon 各 4 字节 + 名称长度 1 字节。 */
+#define kCityRecordHeaderBytes 9u
+/* 最近城市的最大加权距离平方（单位：度²）。1.5° 约 165 公里，足以覆盖
+ * 地级市间距；超出说明坐标落在海上或境外，此时宁可显示“本地”，也不要
+ * 硬套一个几百公里外的城市。 */
+#define kCityMaxDistanceSq (1.5 * 1.5)
+/* 表内名称上限，与生成脚本的 MAX_NAME_BYTES 一致。 */
+#define kCityNameMaxBytes 63u
+
+/* 读小端 int32；不用强制类型转换访问，避免未对齐地址在 Cortex-M0+ 上
+ * 触发 HardFault。 */
+static int32_t weather_read_le_i32(const uint8_t* bytes) {
+  uint32_t value = (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
+                   ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+  return (int32_t)value;
+}
+
+/* 在离线城市表里找距离 (lat, lon) 最近的城市简称。
+ *
+ * 表的生成与格式见 tools/gen_city_table.py：magic "CTY1" + uint16 条数 +
+ * 定长记录。查找用加权平方距离（经度按 cos(纬度) 收缩），只做比较不做开方，
+ * 353 条记录在 RP2040 上约几毫秒，每 30 分钟才执行一次。
+ *
+ * @param table     表起始地址，可为 NULL。
+ * @param size      表字节数。
+ * @param lat       目标纬度，必须在 [-90, 90]。
+ * @param lon       目标经度，必须在 [-180, 180]。
+ * @param out_city  输出缓冲区；失败时写空串。
+ * @param city_size 输出缓冲区容量。
+ * @return 命中（且距离在阈值内）返回 true。
+ */
+bool weather_service_lookup_city(const uint8_t* table, size_t size, double lat,
+                                 double lon, char* out_city, size_t city_size) {
+  if (table == NULL || out_city == NULL || city_size == 0u) {
+    return false;
+  }
+  out_city[0] = '\0';
+  if (!(lat >= -90.0 && lat <= 90.0) || !(lon >= -180.0 && lon <= 180.0)) {
+    return false;
+  }
+  if (size < 6u || table[0] != (uint8_t)kCityTableMagic0 ||
+      table[1] != (uint8_t)kCityTableMagic1 ||
+      table[2] != (uint8_t)kCityTableMagic2 ||
+      table[3] != (uint8_t)kCityTableMagic3) {
+    return false;
+  }
+
+  const uint16_t count =
+      (uint16_t)((uint16_t)table[4] | ((uint16_t)table[5] << 8));
+  const double lon_scale = cos(lat * 3.14159265358979323846 / 180.0);
+  const uint8_t* best_name = NULL;
+  size_t best_length = 0;
+  double best_distance = kCityMaxDistanceSq;
+  size_t offset = 6u;
+
+  for (uint16_t i = 0; i < count; ++i) {
+    if (offset + kCityRecordHeaderBytes > size) {
+      return false;
+    }
+    const int32_t lat_e4 = weather_read_le_i32(table + offset);
+    const int32_t lon_e4 = weather_read_le_i32(table + offset + 4);
+    const size_t name_length = table[offset + 8];
+    offset += kCityRecordHeaderBytes;
+    if (name_length == 0u || name_length > kCityNameMaxBytes ||
+        offset + name_length > size) {
+      return false;
+    }
+
+    const double delta_lat = lat - (double)lat_e4 / 10000.0;
+    const double delta_lon = (lon - (double)lon_e4 / 10000.0) * lon_scale;
+    const double distance = delta_lat * delta_lat + delta_lon * delta_lon;
+    if (distance < best_distance) {
+      best_distance = distance;
+      best_name = table + offset;
+      best_length = name_length;
+    }
+    offset += name_length;
+  }
+
+  if (best_name == NULL) {
+    return false;
+  }
+  /* 表内名称不带 NUL，先落到定长缓冲再复用统一的 UTF-8 安全截断。 */
+  char name[kCityNameMaxBytes + 1u];
+  memcpy(name, best_name, best_length);
+  name[best_length] = '\0';
+  weather_copy_trimmed(out_city, city_size, name);
+  return out_city[0] != '\0';
 }
 
 static bool weather_text_is_empty(const char* text) {
@@ -621,8 +717,14 @@ static const char* s_request_host = kForecastHost;
 /* IP 定位只是“锦上添花”：拿到坐标就用，拿不到就退回默认北京。定位源在
  * 部分网络下可能被黑洞，若沿用 10 秒连接超时，每次开机都要白等 10 秒，
  * 还会挤占监督任务的 30 秒窗口，因此单独给一个更短的超时。 */
-#define kWeatherGeoConnectTimeoutMs 4000u
-#define kWeatherTlsWaitMs 5000u
+#define kWeatherGeoConnectTimeoutMs 6000u
+/* TLS 读等待：Wi-Fi 链路存在几十毫秒的 RTT 抖动，5 秒在握手阶段偶发超时
+ * （实测腾讯定位与 Open-Meteo 同时报 “operation timed out”）。10 秒既能
+ * 覆盖一次完整的证书链验签与重传，又不会让失败路径拖过监督窗口。 */
+#define kWeatherTlsWaitMs 10000u
+/* DNS 等待单独给 5 秒：与 TLS 读超时共用 10 秒会让「解析失败 + 连接超时 +
+ * 握手超时」累计到 26 秒，逼近监督任务的 30 秒窗口。 */
+#define kWeatherDnsWaitMs 5000u
 #define kWeatherRequestBytes 512u
 #define kWeatherResponseBytes 7168u
 #define kWeatherRingBytes 8192u
@@ -857,6 +959,8 @@ static bool weather_resolve(void) {
   UNLOCK_TCPIP_CORE();
 
   if (error == ERR_OK) {
+    printf("DNS %s -> %s（缓存）\n", s_request_host,
+           ipaddr_ntoa(&s_dns_address));
     return true;
   }
   if (error != ERR_INPROGRESS) {
@@ -864,7 +968,7 @@ static bool weather_resolve(void) {
     weather_log_error("域名解析", (int)error);
     return false;
   }
-  if (xSemaphoreTake(s_dns_sem, pdMS_TO_TICKS(kWeatherTlsWaitMs)) != pdTRUE) {
+  if (xSemaphoreTake(s_dns_sem, pdMS_TO_TICKS(kWeatherDnsWaitMs)) != pdTRUE) {
     s_error_code = kWeatherErrorDns;
     weather_log_error("域名解析超时", -1);
     return false;
@@ -874,6 +978,9 @@ static bool weather_resolve(void) {
     weather_log_error("域名解析", -1);
     return false;
   }
+  /* 打印解析结果：TLS 阶段“TCP 已连上但服务器不回包”时，唯一能区分
+   * DNS 劫持与链路阻断的证据就是这里解析到的地址。 */
+  printf("DNS %s -> %s\n", s_request_host, ipaddr_ntoa(&s_dns_address));
   return true;
 }
 
@@ -1220,6 +1327,8 @@ static bool weather_send_geo_request(const char* host, const char* path) {
  * 连接、握手、请求、读取的失败分支统一在这里关闭 TCP。 */
 static char* weather_geo_fetch_body(const char* host, const char* path,
                                     size_t* out_length) {
+  s_tls_recv_calls = 0;
+  s_tls_recv_timeouts = 0;
   int error = mbedtls_ssl_session_reset(&s_ssl);
   if (error != 0) {
     weather_log_error("重置 IP 定位 TLS 会话", error);
@@ -1241,6 +1350,8 @@ static char* weather_geo_fetch_body(const char* host, const char* path,
   error = mbedtls_ssl_handshake(&s_ssl);
   if (error != 0) {
     weather_log_error("IP 定位 TLS 握手", error);
+    printf("定位握手诊断：TLS 读取 %u 次，等待超时 %u 次。\n",
+           (unsigned)s_tls_recv_calls, (unsigned)s_tls_recv_timeouts);
     weather_tcp_close();
     return NULL;
   }
@@ -1263,6 +1374,9 @@ static char* weather_geo_fetch_body(const char* host, const char* path,
   char* body =
       (char*)weather_service_http_body(s_response, length, &body_length);
   if (body == NULL || body_length == 0) {
+    /* 这是定位链路上唯一的静默失败点：TCP 与 TLS 都成功、但响应体取不到
+     * 时，上层只会看到“定位失败”，无法判断是代理拦截还是服务器异常。 */
+    weather_log_error("解析定位 HTTP 响应", -1);
     return NULL;
   }
   body[body_length] = '\0';
@@ -1284,16 +1398,28 @@ static bool weather_fetch_geo_provider(const WeatherGeoProvider* provider) {
     return false;
   }
   /* 中文城市名才允许上屏：免 Key 源（ip.sb / ipinfo.io）返回 “Hangzhou”
-   * 这类英文名，直接覆盖会让天气行变成英文。此时保留上一次的中文城市，
-   * 若还停在默认“北京”，改成“本地”——绝不能把当地温度标成北京。 */
+   * 这类英文名，直接覆盖会让天气行变成英文。此时先用坐标查随固件打包的
+   * 离线城市表——这是唯一不依赖外网、也不受定位 API 可达性影响的兜底。 */
   if (city[0] != '\0' && weather_service_text_is_chinese(city)) {
     snprintf(s_dynamic_city, sizeof(s_dynamic_city), "%s", city);
     s_city_is_chinese = true;
-  } else if (!s_city_is_chinese && strcmp(s_dynamic_city, "北京") == 0) {
-    snprintf(s_dynamic_city, sizeof(s_dynamic_city), "本地");
-  }
-  if (city[0] != '\0' && !weather_service_text_is_chinese(city)) {
-    printf("定位源 %s 返回非中文城市名“%s”，已忽略。\n", provider->host, city);
+  } else {
+    if (city[0] != '\0') {
+      printf("定位源 %s 返回非中文城市名“%s”，改用离线城市表。\n",
+             provider->host, city);
+    }
+    char matched[32] = {0};
+    const AssetBlob* table = asset_store_city_table();
+    if (table != NULL &&
+        weather_service_lookup_city(table->data, table->size, s_latitude,
+                                    s_longitude, matched, sizeof(matched))) {
+      snprintf(s_dynamic_city, sizeof(s_dynamic_city), "%s", matched);
+      s_city_is_chinese = true;
+      printf("离线城市表匹配：%.4f, %.4f -> %s\n", s_latitude, s_longitude,
+             matched);
+    } else if (!s_city_is_chinese && strcmp(s_dynamic_city, "北京") == 0) {
+      snprintf(s_dynamic_city, sizeof(s_dynamic_city), "本地");
+    }
   }
   printf("IP 定位成功（%s）：%.4f, %.4f，城市 %s\n", provider->host, s_latitude,
          s_longitude, s_dynamic_city);
@@ -1417,6 +1543,11 @@ static int weather_fetch_once(void) {
     } else {
       weather_log_error("TLS 握手", error);
     }
+    /* 读取次数与超时次数是区分“服务器不回包”和“验签计算慢”的唯一依据：
+     * 超时次数接近读取次数说明一直在等数据（链路/中间设备问题）。 */
+    printf("握手诊断：连接 %u ms，TLS 读取 %u 次，等待超时 %u 次。\n",
+           (unsigned)pdTICKS_TO_MS(xTaskGetTickCount() - connected_at),
+           (unsigned)s_tls_recv_calls, (unsigned)s_tls_recv_timeouts);
     weather_tcp_close();
     return -1;
   }

@@ -118,7 +118,7 @@
 
 两个启动脚本的退出码约定一致：`0` 正常退出或 Ctrl+C，`1` 环境不满足，`2` 采集器启动失败。
 
-> 纯命令行路径不包含桌面伴侣，因此不会有 CTL 天气推送；不过固件自身会通过腾讯位置服务（可选 Key；未配置回退 api.ip.sb / ipinfo.io）定位 + Open-Meteo 免 Key 自主拉取天气，配好 Wi-Fi 后天气行无需天气 Key 即可显示。
+> 纯命令行路径不包含桌面伴侣，因此不会有 CTL 天气推送；不过固件自身会通过腾讯位置服务（可选 Key；未配置或不可达时回退 api.ip.sb / ipinfo.io）定位 + Open-Meteo 免 Key 自主拉取天气，配好 Wi-Fi 后天气行无需天气 Key 即可显示。免 Key 源只给英文城市名，固件会用随 Flash 打包的 353 城市离线表把坐标换成中文名（`tools/gen_city_table.py` 生成）。
 
 ## 硬件、固件与配网
 
@@ -167,7 +167,7 @@ Pico W 的无线模块仅支持 2.4 GHz 频段；路由器需开启 2.4 GHz，�
 
 构建时 `tools/sync_secrets.py` 会把它生成为被 `.gitignore` 忽略的 `firmware_secrets.h`。不要手工编辑该头文件，也不要提交、粘贴或截图任何 `*_secrets.py`。
 
-天气源有两条：固件通过腾讯位置服务（可选 Key，未配置回退 api.ip.sb / ipinfo.io）定位 + Open-Meteo 免 Key 自主拉取；桌面伴侣通过 `CTL` 推送 Open-Meteo 中文天气。天气数据本身都不需要 Key。HTTPS 请求校验证书链和主机名，使用随固件部署的天气根证书（`weather_root_ca.pem`，含 ISRG Root X1/X2、GTS Root R1/R4 与 DigiCert Global Root G2），不提供关闭校验的开关。
+天气源有两条：固件通过腾讯位置服务（可选 Key，未配置或不可达时回退 api.ip.sb / ipinfo.io）定位 + Open-Meteo 免 Key 自主拉取；桌面伴侣通过 `CTL` 推送 Open-Meteo 中文天气。免 Key 定位源返回英文城市名时，固件按坐标查询随 Flash 打包的离线城市表（353 个地级市，约 5.5 KB），屏幕始终显示中文城市。天气数据本身都不需要 Key。HTTPS 请求校验证书链和主机名，使用随固件部署的天气根证书（`weather_root_ca.pem`，含 ISRG Root X1/X2、GTS Root R1/R4 与 DigiCert Global Root G2），不提供关闭校验的开关。
 
 ### 构建与烧录
 
@@ -244,7 +244,8 @@ USB CDC 串口不需要特殊波特率，用任意串口终端打开即可；终
 | 现象                           | 排查方向                                                                                                         |
 | ------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
 | Pico 一直显示时钟模式          | 主机与 Pico 不在同一广播域、Pico Wi‑Fi 未连接，或 UDP 8765 被防火墙拦截；确认桌面伴侣选中的物理网卡有默认网关    |
-| 天气行显示「天气暂不可用」     | Pico 未联网（Wi-Fi 未连接或 NTP 未就绪）、IP 定位（腾讯位置服务 / api.ip.sb / ipinfo.io）或 Open-Meteo 请求失败；也可能是 DNS / TLS / 网络出口问题 |
+| 天气行显示「天气暂不可用」     | Pico 未联网（Wi-Fi 未连接或 NTP 未就绪）、IP 定位（腾讯位置服务 / api.ip.sb / ipinfo.io）或 Open-Meteo 请求失败；也可能是 DNS / TLS / 网络出口问题。串口日志里 `DNS 域名 -> IP`、`握手诊断` 与 `天气阶段耗时` 三行可区分 DNS 污染、TCP 不通与握手超时 |
+| 天气行显示英文城市名 | 不应再出现：免 Key 源返回英文名时固件改用离线城市表；若仍出现请附串口日志 |
 | 时间显示 `--:--` 或 `--:--:--` | Pico 未联网或 NTP 请求失败；确认 Wi‑Fi 与 UDP 123 出站未被拦截                                                   |
 | GPU 卡片显示 `GPU VRAM`        | 独显处于运行时挂起，`utilization.gpu` 为 `[N/A]`，卡片改画显存占用比例与「已用/总量」；唤醒独显后自动回到利用率    |
 | GPU 显示 `--`                  | 没有 NVIDIA 显卡 / 驱动，或 `nvidia-smi` 不在 PATH，且显存也读不到；这是预期行为                                 |

@@ -129,7 +129,8 @@ add_executable(test_weather_service
     ../src/services/weather_service.c
     ../src/state/system_state.c
 )
-target_link_libraries(test_weather_service Threads::Threads cjson_lib)
+# m：离线城市表按 cos(纬度) 收缩经度，需要 libm。
+target_link_libraries(test_weather_service Threads::Threads cjson_lib m)
 
 # ============================================================
 # 后续任务的测试目标请追加到本行之前，并在下面补 add_test。

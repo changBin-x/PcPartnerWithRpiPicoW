@@ -27,6 +27,11 @@ const AssetBlob* asset_store_font_cn(void);
  * 调用 asset_store_init 成功前返回 NULL。 */
 const AssetBlob* asset_store_lunar_table(void);
 
+/* 离线城市表（magic "CTY1"）：353 个地级市中心坐标与中文简称。
+ * 用于在没有可用定位 API 时，把公网 IP 的经纬度换算成中文城市名。
+ * 调用 asset_store_init 成功前返回 NULL。 */
+const AssetBlob* asset_store_city_table(void);
+
 /* 高德地图 Web 服务根证书（PEM）。
  * 调用 asset_store_init 成功前返回 NULL。 */
 const AssetBlob* asset_store_amap_root_ca(void);

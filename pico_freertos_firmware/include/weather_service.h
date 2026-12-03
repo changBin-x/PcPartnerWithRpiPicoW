@@ -42,6 +42,15 @@ bool weather_service_parse_tencent_geo_json(const char* json, double* out_lat,
  * 城市；非法 UTF-8 一律返回 false，交由调用方使用“本地”兜底。 */
 bool weather_service_text_is_chinese(const char* text);
 
+/* 在离线城市表（magic "CTY1"，见 tools/gen_city_table.py）里按经纬度找
+ * 最近的城市中文简称。
+ *
+ * 表随固件打包进 Flash，因此即使所有定位 API 都不可达，只要拿到 IP 坐标
+ * 就能显示中文城市。距离超过约 165 公里（1.5° 加权）视为未命中，返回
+ * false 且把 out_city 置空。 */
+bool weather_service_lookup_city(const uint8_t* table, size_t size, double lat,
+                                 double lon, char* out_city, size_t city_size);
+
 /* 解析 Open-Meteo 实况天气 JSON（纯函数，便于宿主测试）。
  *
  * 读取 current.temperature_2m 与 current.weather_code，把 WMO 码翻译成中文

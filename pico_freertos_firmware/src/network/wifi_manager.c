@@ -357,6 +357,11 @@ static void wifi_manager_task(void* argument) {
   }
   s_network_ready = true;
 
+  /* 关闭 Wi-Fi 省电：这块屏由 USB 常供电，不需要省电。默认的 PM2 会在
+   * 空闲后休眠，下行数据要等下一个 DTIM 才被唤醒，实测表现为 TLS 握手
+   * 偶发 5 秒读超时（天气与 IP 定位同时失败）。关掉后链路延迟稳定。 */
+  (void)cyw43_wifi_pm(&cyw43_state, CYW43_NONE_PM);
+
   int attempt = 0;
   for (;;) {
     FIRMWARE_CHECK_IN(kSupervisorSlotWifi);

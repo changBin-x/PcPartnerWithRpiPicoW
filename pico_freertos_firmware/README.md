@@ -202,7 +202,7 @@ export FREERTOS_KERNEL_PATH="$HOME/pico-toolchain/FreeRTOS-Kernel"
 
 - **USB CDC**：设备以 USB 串口枚举，桌面伴侣发送 `{"prv":"info"}` 之类的单行 JSON，设备以 `@PRV:` 开头的单行 JSON 应答。
 - **SoftAP**：长按 `GP15` 3 秒进入热点配网，网页端用 6 位配对码校验身份；试连失败会回滚旧凭据，不会把设备锁在离线状态。
-- **天气**：固件优先用腾讯位置服务（在 `pico/tencent_secrets.py` 配置 Key）定位到区县并显示中文城市名；未配置或定位失败时回退 api.ip.sb / ipinfo.io 免 Key 定位。天气本身始终由 Open-Meteo 提供，不需要天气 Key；桌面伴侣也可用 Open-Meteo 取数后以 `wx` 控制包推送。
+- **天气**：固件优先用腾讯位置服务（在 `pico/tencent_secrets.py` 配置 Key）定位到区县并显示中文城市名；未配置或定位失败时回退 api.ip.sb / ipinfo.io 免 Key 定位。免 Key 源只返回英文城市名，此时固件用坐标查询随 Flash 打包的离线城市表（`assets/city_table.bin`，353 个地级市，由 `tools/gen_city_table.py` 生成）得到中文名，因此屏幕不会再出现英文城市。天气本身始终由 Open-Meteo 提供，不需要天气 Key；桌面伴侣也可用 Open-Meteo 取数后以 `wx` 控制包推送。
 
 > RP2040 外挂的 QSPI Flash 没有片上加密熔丝，Sector 510 可通过 BOOTSEL 物理读出。请仅在可信环境中部署设备，不要把设备连同敏感网络凭据交给不可信的人。
 

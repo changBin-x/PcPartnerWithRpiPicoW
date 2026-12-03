@@ -34,6 +34,19 @@ static void test_lunar_table(void) {
   printf("PASS: 农历表 %zu 字节，magic=%.4s\n", blob->size, blob->data);
 }
 
+static void test_city_table(void) {
+  const AssetBlob* blob = asset_store_city_table();
+  assert(blob != NULL);
+  assert(blob->data != NULL);
+  /* 表头 magic 为 "CTY1"，记录数由紧随其后的 uint16 给出（353 个城市）。 */
+  assert(blob->size > 6u);
+  assert(memcmp(blob->data, "CTY1", 4) == 0);
+  const uint16_t count =
+      (uint16_t)((uint16_t)blob->data[4] | ((uint16_t)blob->data[5] << 8));
+  assert(count > 300u);
+  printf("PASS: 城市表 %zu 字节，%u 个城市\n", blob->size, (unsigned)count);
+}
+
 static void test_certificates(void) {
   const AssetBlob* amap = asset_store_amap_root_ca();
   const AssetBlob* hko = asset_store_hko_root_ca();
@@ -68,6 +81,7 @@ int main(void) {
   /* 初始化之前所有访问器都必须返回 NULL，避免调用方拿到半初始化的指针。 */
   assert(asset_store_font_cn() == NULL);
   assert(asset_store_lunar_table() == NULL);
+  assert(asset_store_city_table() == NULL);
   assert(asset_store_amap_root_ca() == NULL);
   assert(asset_store_hko_root_ca() == NULL);
   assert(asset_store_weather_root_ca() == NULL);
@@ -75,6 +89,7 @@ int main(void) {
   assert(asset_store_init());
   test_font_cn();
   test_lunar_table();
+  test_city_table();
   test_certificates();
   printf("PASS: test_asset_store\n");
   return 0;
