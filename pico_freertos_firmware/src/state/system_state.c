@@ -14,8 +14,14 @@
 
 #include <string.h>
 
-/* PC 指标超时阈值：超过该时长未收到新指标即判定 PC 离线。 */
-#define kPcMetricTimeoutMs 3000u
+/* PC 指标超时阈值：超过该时长未收到新指标即判定 PC 离线。
+ *
+ * 取 5000 ms 而不是 3000 ms 的依据：主机以 1 Hz 广播指标，3 秒窗口只能
+ * 容忍 2 个连续丢包。而主机侧一次 nvidia-smi 查询在 Optimus 唤醒场景下
+ * 最坏要 2.5 秒（见 pc_metrics/collectors.py），叠加 Windows 调度抖动后
+ * 单拍已逼近 3 秒；无线侧的广播包又没有重传。实测表现就是仪表盘偶尔闪回
+ * 时钟页。5 秒可容忍 4 个连续丢包，同时仍能在用户离座前完成切换。 */
+#define kPcMetricTimeoutMs 5000u
 
 #if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
 
@@ -85,7 +91,7 @@ void system_state_init(void) {
 }
 
 void system_state_update_metrics(const PcMetricsData* metrics,
-                                 uint32_t current_tick) {
+                                 uint32_t current_ms) {
   if (metrics == NULL) {
     return;
   }
@@ -101,7 +107,7 @@ void system_state_update_metrics(const PcMetricsData* metrics,
 
   STATE_LOCK();
   s_global_snapshot.metrics = *metrics;
-  s_global_snapshot.last_pc_metric_tick = current_tick;
+  s_global_snapshot.last_pc_metric_ms = current_ms;
   s_global_snapshot.pc_online = true;
   if (s_global_snapshot.ui_mode != kUiModeProvision) {
     s_global_snapshot.ui_mode = kUiModeDashboard;
@@ -182,10 +188,10 @@ void system_state_exit_provision(void) {
   STATE_UNLOCK();
 }
 
-void system_state_check_timeouts(uint32_t current_tick) {
+void system_state_check_timeouts(uint32_t current_ms) {
   STATE_LOCK();
   if (s_global_snapshot.pc_online) {
-    uint32_t elapsed = current_tick - s_global_snapshot.last_pc_metric_tick;
+    uint32_t elapsed = current_ms - s_global_snapshot.last_pc_metric_ms;
     if (elapsed > kPcMetricTimeoutMs) {
       s_global_snapshot.pc_online = false;
       if (s_global_snapshot.ui_mode != kUiModeProvision) {

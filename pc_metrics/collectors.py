@@ -15,10 +15,10 @@ GPU_FAILURE_THRESHOLD = 3
 GPU_RETRY_COOLDOWN_SECONDS = 10.0
 # nvidia-smi 在 Optimus 笔记本上要先唤醒运行时挂起的独显，实测首次查询常需
 # 1~2 秒；原来 0.7 秒的超时会把“慢”误判成“没有 GPU”，三次失败后直接停查，
-# 屏幕永远显示 --。2.5 秒既覆盖唤醒，又小于 Pico 判定主机离线的 3 秒。
+# 屏幕永远显示 --。2.5 秒既覆盖唤醒，又小于 Pico 判定主机离线的 5 秒。
 GPU_QUERY_TIMEOUT_SECONDS = 2.5
 # GPU 利用率变化本来就慢，没必要跟着 1Hz 采样逐包查；每 3 秒查一次，其余
-# 采样复用缓存值，避免一次慢查询把整条 UDP 节奏拖出 3 秒空窗。
+# 采样复用缓存值，避免一次慢查询把整条 UDP 节奏拖出离线空窗。
 GPU_REFRESH_INTERVAL_SECONDS = 3.0
 # 单次查询失败时继续沿用最近一次成功值的时长，防止偶发抖动让屏幕闪回 --。
 GPU_VALUE_TTL_SECONDS = 20.0
@@ -275,7 +275,7 @@ class MetricsCollector:
 
         采样循环是 1Hz，而 ``nvidia-smi`` 唤醒挂起显卡可能要 1~2 秒。若每个
         采样都同步查询，一次慢查询就会让 UDP 广播中断超过 Pico 判定主机离线
-        的 3 秒阈值，屏幕切回时钟页。这里把查询频率压到每 3 秒一次，其余
+        的离线阈值，屏幕切回时钟页。这里把查询频率压到每 3 秒一次，其余
         采样复用最近一次成功值。
         """
         if now - self._gpu_last_query >= GPU_REFRESH_INTERVAL_SECONDS:

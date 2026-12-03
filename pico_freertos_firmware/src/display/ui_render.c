@@ -685,6 +685,13 @@ static void vTaskUIRender(void* context) {
     system_state_check_timeouts((uint32_t)pdTICKS_TO_MS(xTaskGetTickCount()));
     SystemSnapshot current;
     system_state_get_snapshot(&current);
+    /* 掉线瞬间把“距上一包多久”打出来：5 秒出头说明只是丢包，几十秒说明
+     * 主机停发或链路断开，两者现场处理方式完全不同。 */
+    if (previous.pc_online && !current.pc_online) {
+      const uint32_t now_ms = (uint32_t)pdTICKS_TO_MS(xTaskGetTickCount());
+      printf("主机离线：距上一指标包 %u ms，切回时钟页。\n",
+             (unsigned)(now_ms - current.last_pc_metric_ms));
+    }
     /* 按键与渲染共用 20 ms 节拍：消抖需要稳定采样周期。 */
     if (s_input_source != NULL && s_input_source->poll_click != NULL &&
         s_input_source->poll_click()) {

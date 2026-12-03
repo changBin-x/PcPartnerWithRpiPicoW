@@ -9,7 +9,7 @@
 - 天气：注入的模拟数据（标题栏标注）。
 
 键盘：T = 回到 NOVA 01（真实 theme_switch_advance）
-      F = 暂停/恢复指标广播（演示真实 3 秒断流自动切页）
+      F = 暂停/恢复指标广播（演示真实 5 秒断流自动切页）
       1 = 直选 NOVA 01，ESC = 退出
       Alt/Ctrl 组合的全局热键（Ctrl+Alt+1/T/F）在窗口失焦时也可用
 鼠标：点击底部主题徽章切主题，点击右侧按钮暂停/恢复（远程客户端最稳）
@@ -341,7 +341,7 @@ def draw_hud(dll, screen, font, small, paused: bool,
     hits["pause"] = btn
 
     if paused:
-        warn = "已暂停：右面板可看到 3 秒断流后自动切页"
+        warn = "已暂停：右面板可看到 5 秒断流后自动切页"
         screen.blit(small.render(warn, True, (245, 166, 35)),
                     (btn.right + 16, bar.top + 17))
 
@@ -476,7 +476,7 @@ def main() -> int:
     def toggle_pause(source: str = "按键") -> None:
         if pause_event.is_set():
             pause_event.clear()
-            log(f"[{source}] 广播已暂停（真实 3 秒超时切页）")
+            log(f"[{source}] 广播已暂停（真实 5 秒超时切页）")
         else:
             pause_event.set()
             log(f"[{source}] 广播已恢复")

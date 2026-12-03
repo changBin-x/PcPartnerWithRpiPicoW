@@ -473,6 +473,7 @@ def run(
 
     sequence = 0
     deadline = now()
+    last_sent_at: float | None = None
     failures = 0
     drops = 0
     gpu_warning_printed = False
@@ -510,6 +511,20 @@ def run(
                         config.UDP_PORT,
                     )
                     sequence += 1
+                    sent_at = now()
+                    if last_sent_at is not None:
+                        gap = sent_at - last_sent_at
+                        # 设备端按“多久没收到包”判定离线。这里把异常长的
+                        # 发包间隔打出来：如果跳时钟时日志里刚好有这条，
+                        # 就说明是主机采样阻塞（常见于 nvidia-smi 唤醒独显），
+                        # 而不是网络丢包或固件问题。
+                        if gap > interval * 1.5:
+                            print(
+                                f"指标包间隔 {gap:.2f} 秒（节拍 {interval:g} 秒），"
+                                "设备端可能短暂判定主机离线。",
+                                file=sys.stderr,
+                            )
+                    last_sent_at = sent_at
                 deadline = _next_deadline(deadline, interval, now())
             except (ValueError, KeyError, TypeError, OSError, psutil.Error) as exc:
                 rebuild_needed = isinstance(

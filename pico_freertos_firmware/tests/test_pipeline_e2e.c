@@ -85,8 +85,8 @@ int main(void) {
     CHECK(bg_count >= 200);
   }
 
-  /* 指标超时后必须回到时钟页。 */
-  system_state_check_timeouts(1000 + 3001);
+  /* 指标超时后必须回到时钟页（阈值 5000 ms）。 */
+  system_state_check_timeouts(1000 + 5001);
   system_state_get_snapshot(&snap);
   CHECK(!snap.pc_online);
   CHECK(snap.ui_mode == kUiModeClock);

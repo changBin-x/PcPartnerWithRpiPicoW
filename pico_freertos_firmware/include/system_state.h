@@ -90,7 +90,10 @@ typedef struct {
   ClockData clock;
   LunarData lunar;
   WeatherData weather;
-  uint32_t last_pc_metric_tick;
+  /** 最近一次有效指标包到达时刻（毫秒，来自 xTaskGetTickCount 换算）。
+   *  与 system_state_check_timeouts 的入参单位必须一致，否则离线判定会
+   *  按错误的时间基准计算。 */
+  uint32_t last_pc_metric_ms;
   /** 每秒一次的 CPU 历史环形缓冲（0..100，或 kMetricHistoryInvalid）。
    *  由 system_state 按秒推进，供示波流波形等需要趋势的界面消费。 */
   uint8_t cpu_history[kMetricHistorySlots];
@@ -106,8 +109,9 @@ typedef struct {
 } SystemSnapshot;
 
 void system_state_init(void);
+/** @brief 写入一帧指标并刷新在线时间戳（毫秒）。 */
 void system_state_update_metrics(const PcMetricsData* metrics,
-                                 uint32_t current_tick);
+                                 uint32_t current_ms);
 void system_state_update_clock(const ClockData* clock);
 void system_state_update_lunar(const LunarData* lunar);
 void system_state_update_weather(const WeatherData* weather);
@@ -118,7 +122,8 @@ void system_state_set_theme(UiThemeId theme_id);
 void system_state_set_provision(const ProvisionUiData* provision);
 /** @brief 清空配网展示数据并按 pc_online 恢复仪表盘或时钟页。 */
 void system_state_exit_provision(void);
-void system_state_check_timeouts(uint32_t current_tick);
+/** @brief 按毫秒时间戳检查主机是否超时；超时后切到时钟页。 */
+void system_state_check_timeouts(uint32_t current_ms);
 void system_state_get_snapshot(SystemSnapshot* out_snapshot);
 
 #endif /* PICO_FREERTOS_FIRMWARE_INCLUDE_SYSTEM_STATE_H_ */

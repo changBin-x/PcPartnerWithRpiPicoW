@@ -162,7 +162,7 @@ SIM_EXPORT int sim_feed_packet(const unsigned char* data, unsigned int length) {
  * 每一帧调用（约 20 ms 一次）：
  *  - 秒变化时用真实 ntp_service 换算函数推进墙钟（UTC+8）；
  *  - 日期变化时用真实农历表换算（实际上随秒一起查，与固件节奏一致）；
- *  - 推进 3 秒断流状态机（真实超时逻辑）。
+ *  - 推进 5 秒断流状态机（真实超时逻辑）。
  */
 SIM_EXPORT void sim_tick(void) {
   const long long now_ms = GetTickCount64();

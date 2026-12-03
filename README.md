@@ -1,6 +1,6 @@
 # Pico W 电脑状态屏
 
-把一块 1.8 英寸的 ST7735S 小屏接到 Raspberry Pi Pico W 上，你就得到一块局域网桌面副屏：Windows 10/11 或 Jetson Orin 在线时，它显示 CPU、GPU、内存和网卡速率；主机离线超过 3000 ms，它自动切换到时钟与万年历模式，显示 UTC+8 大号时间、公历日期星期、1901–2100 年香港天文台（HKO）干支农历和在线天气。
+把一块 1.8 英寸的 ST7735S 小屏接到 Raspberry Pi Pico W 上，你就得到一块局域网桌面副屏：Windows 10/11 或 Jetson Orin 在线时，它显示 CPU、GPU、内存和网卡速率；主机离线超过 5000 ms，它自动切换到时钟与万年历模式，显示 UTC+8 大号时间、公历日期星期、1901–2100 年香港天文台（HKO）干支农历和在线天气。
 
 **你需要准备**：Pico W（RP2040）、ST7735S `128×160` SPI TFT、`GP15` 轻触按键、2.4 GHz Wi‑Fi，以及主机与 Pico 所在的可广播局域网。
 
@@ -8,7 +8,7 @@
 
 - **一眼看到主机负载**：CPU、GPU、RAM 与 ETH RX/TX 常驻屏幕，不用切窗口或开任务管理器。
 - **NOVA 01 单主题视觉**：纯黑底、深炭圆角卡片、霓虹青/紫/蓝强调色，128×160 竖屏双页统一使用同一套设计语言。
-- **主机离线不黑屏**：3 秒没有指标就切到时钟与万年历模式，时间、日期、农历和天气一屏显示。
+- **主机离线不黑屏**：5 秒没有指标就切到时钟与万年历模式，时间、日期、农历和天气一屏显示。
 - **配网不用重烧**：Windows / Ubuntu 均可通过 USB CDC 或 SoftAP 写入 Wi‑Fi 凭据，断电保留。
 - **软硬件都在仓库里**：C + FreeRTOS 固件、Python 采集器、Windows 桌面伴侣、3D 打印外壳和宿主仿真。
 
@@ -221,8 +221,8 @@ python tools/flash_pico.py --wx      # 触发一次天气立即重试
 
 | 模式   | 触发条件                          | 屏幕内容                                                                       |
 | ------ | --------------------------------- | ------------------------------------------------------------------------------ |
-| 仪表盘 | 最近 3000 ms 内收到有效指标包     | 顶栏状态图标、时间、日期、天气行、CPU / GPU / RAM 卡片与进度条、ETH RX/TX 速率；GPU 利用率不可用时该卡片改显示显存占用比例 |
-| 时钟   | 未收到指标，或超过 3000 ms 未更新 | 天气行、大号 UTC+8 时间、日期 / 星期、干支农历                                 |
+| 仪表盘 | 最近 5000 ms 内收到有效指标包     | 顶栏状态图标、时间、日期、天气行、CPU / GPU / RAM 卡片与进度条、ETH RX/TX 速率；GPU 利用率不可用时该卡片改显示显存占用比例 |
+| 时钟   | 未收到指标，或超过 5000 ms 未更新 | 天气行、大号 UTC+8 时间、日期 / 星期、干支农历                                 |
 | 配网   | 长按 GP15 或 USB 配网             | 热点名、6 位 OTP、配网状态                                                     |
 
 时间以 UTC+8 显示；NTP 成功前显示 `--:--` 或 `--:--:--` 占位。天气行显示天气现象与摄氏温度；`旧` 前缀表示当前展示的是断网或请求失败前的缓存，没有可用缓存时显示「天气暂不可用」。天气请求在后台任务执行，不阻塞绘屏和指标刷新。
@@ -236,7 +236,7 @@ USB CDC 串口不需要特殊波特率，用任意串口终端打开即可；终
 1. 先不启动主机指标服务，上电 Pico；确认屏幕显示时钟、日期与天气。
 2. 启动主机指标服务，确认打印的网卡地址和广播目标属于同一网段。
 3. 屏幕切到仪表盘；CPU / GPU / RAM 与任务管理器大致一致，ETH RX/TX 随网络活动变化。
-4. 停止指标服务或拔掉主机网线，等待 3 秒，屏幕切到时钟模式。
+4. 停止指标服务或拔掉主机网线，等待 5 秒，屏幕切到时钟模式。
 5. 重新启动指标服务，屏幕立即回到仪表盘。
 
 ### 常见问题
@@ -312,7 +312,7 @@ USB CDC 串口不需要特殊波特率，用任意串口终端打开即可；终
 | -------------- | ---------------------------------- | -------------------------------------------------------------------------------------------- |
 | UDP 广播端口   | `8765`                             | `pc_metrics/config.py`、`pico_freertos_firmware/src/network/udp_listener.c`                  |
 | 指标包上限     | `512` 字节                         | `pc_metrics/protocol.py`、`pico_freertos_firmware/include/metrics_parser.h`                  |
-| 离线判定       | `3000 ms`                          | `pico_freertos_firmware/src/state/system_state.c`                                            |
+| 离线判定       | `5000 ms`                          | `pico_freertos_firmware/src/state/system_state.c`                                            |
 | UI 渲染周期    | `20 ms`                            | `pico_freertos_firmware/src/display/ui_render.c`                                             |
 | 看门狗超时     | `8000 ms`（RP2040 上限 `8388 ms`） | `pico_freertos_firmware/include/supervisor.h`、`pico_freertos_firmware/src/app/supervisor.c` |
 | 天气刷新       | 30 分钟                            | `pico_freertos_firmware/src/services/weather_service.c`                                      |
@@ -425,7 +425,7 @@ python tools/build_lunar_table.py
 | C 固件宿主测试     | WSL 21/21 通过                                                                                                                                                                                                                                                      |
 | 无界面守护进程内存 | 私有约 25.9 MB、RSS 约 43.3 MB（不超过 45 MB）                                                                                                                                                                                                                      |
 | ARM Release 构建   | `arm-none-eabi-gcc 12.2.1`，`.uf2` 2,094,080 字节                                                                                                                                                                                                                   |
-| 实机链路           | Windows + Pico W `COM4`（`v1.5.0`）+ ST7735S（RTSP 相机实拍）：BOOTSEL 烧录、多 IP 物理网卡 + 代理 TUN 自动选网、USB CDC `@PRV` 查询、UDP 零配置探活、NOVA 01 双页实时渲染、时钟模式 + Open-Meteo 天气推送（「扬州」）、停发超过 3 秒后新起点 `seq=0` 恢复仪表盘 |
+| 实机链路           | Windows + Pico W `COM4`（`v1.5.0`）+ ST7735S（RTSP 相机实拍）：BOOTSEL 烧录、多 IP 物理网卡 + 代理 TUN 自动选网、USB CDC `@PRV` 查询、UDP 零配置探活、NOVA 01 双页实时渲染、时钟模式 + Open-Meteo 天气推送（「扬州」）、停发超过 5 秒后新起点 `seq=0` 恢复仪表盘 |
 | 待补验证           | Inno Setup 6 安装包 `.exe` 实包构建、物理设备 SoftAP 网页配网全点击流、24 小时连续运行 / 看门狗超时复位长时间压测                                                                                                                                                   |
 
 ## 已知限制

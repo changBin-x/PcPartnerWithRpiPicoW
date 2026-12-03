@@ -20,7 +20,7 @@ static void test_init_defaults(void) {
   assert(snap.pc_online == false);
   assert(snap.wifi_connected == false);
   assert(snap.metrics.seq == 0);
-  assert(snap.last_pc_metric_tick == 0);
+  assert(snap.last_pc_metric_ms == 0);
   assert(snap.clock.time_synced == false);
   assert(snap.lunar.valid == false);
   assert(snap.weather.valid == false);
@@ -59,14 +59,16 @@ static void test_update_metrics_switches_to_dashboard(void) {
   assert(strcmp(snap.metrics.cpu_label, "Orin NX") == 0);
   assert(strcmp(snap.metrics.gpu_label, "Orin nvgpu") == 0);
   assert(strcmp(snap.metrics.ram_label, "16G") == 0);
-  assert(snap.last_pc_metric_tick == 1000);
+  assert(snap.last_pc_metric_ms == 1000);
 }
 
 static void test_timeout_does_not_fire_before_threshold(void) {
   SystemSnapshot snap;
 
-  /* 4001 - 1000 = 3001 > 3000 才超时；先验证 3000 - 1000 = 2000 不切换。 */
-  system_state_check_timeouts(3000);
+  /* 阈值 5000 ms：1000 + 4999 = 5999 仍在容忍范围内。
+   * 这里刻意覆盖 3 秒到 5 秒之间的旧阈值区间——主机侧一次慢采样
+   * （nvidia-smi 最坏 2.5 秒）加一个丢包就会落进这个区间，不能切页。 */
+  system_state_check_timeouts(5999);
 
   system_state_get_snapshot(&snap);
   assert(snap.pc_online == true);
@@ -76,7 +78,7 @@ static void test_timeout_does_not_fire_before_threshold(void) {
 static void test_timeout_falls_back_to_clock(void) {
   SystemSnapshot snap;
 
-  system_state_check_timeouts(4001); /* 4001 - 1000 = 3001 > 3000 */
+  system_state_check_timeouts(6001); /* 6001 - 1000 = 5001 > 5000 */
 
   system_state_get_snapshot(&snap);
   assert(snap.pc_online == false);

@@ -21,6 +21,7 @@ import math
 import os
 import socket
 import struct
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -708,6 +709,7 @@ class MetricsRunner:
         collector: MetricsCollector | None = None
         collector_nic: str | None = None
         failures = 0
+        last_sent_at: float | None = None
 
         try:
             while not self._stop.is_set():
@@ -790,6 +792,21 @@ class MetricsRunner:
                     else:
                         failures = 0
                         self._record_sent()
+                        sent_at = self._monotonic()
+                        # 设备端按“多久没收到包”切时钟页。把异常长的发包
+                        # 间隔打出来，跳页时就能区分是主机采样阻塞还是
+                        # 网络丢包，不必拆机看串口。
+                        if (
+                            last_sent_at is not None
+                            and sent_at - last_sent_at > interval * 1.5
+                        ):
+                            print(
+                                f"指标包间隔 {sent_at - last_sent_at:.2f} 秒"
+                                f"（节拍 {interval:g} 秒），"
+                                "设备端可能短暂判定主机离线。",
+                                file=sys.stderr,
+                            )
+                        last_sent_at = sent_at
 
                 remaining = interval - (self._monotonic() - started_at)
                 if remaining > 0:

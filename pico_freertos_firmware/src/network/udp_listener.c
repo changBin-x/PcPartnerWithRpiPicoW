@@ -171,7 +171,9 @@ static bool udp_listener_handle_packet(UdpPacket* packet) {
   if (metrics_result == kMetricsParseOk) {
     s_metrics_session_active = true;
     s_last_metrics_ms = now_ms;
-    system_state_update_metrics(&metrics, now_tick);
+    /* 时间戳必须是毫秒：离线判定用 pdTICKS_TO_MS 换算后的时间轴，
+     * 直接传原始 tick 在非 1 kHz 节拍下会差出一个数量级。 */
+    system_state_update_metrics(&metrics, now_ms);
     return false;
   }
 
