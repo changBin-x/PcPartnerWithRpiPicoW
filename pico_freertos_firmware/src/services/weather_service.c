@@ -617,12 +617,15 @@ bool weather_service_parse_geo_json(const char* json, double* out_lat,
  * 成功时写入经纬度与城市名，失败不修改输出。 */
 bool weather_service_parse_tencent_geo_json(const char* json, double* out_lat,
                                             double* out_lon, char* out_city,
-                                            size_t city_size) {
+                                            size_t city_size, int* out_status) {
   if (json == NULL || out_lat == NULL || out_lon == NULL || out_city == NULL ||
       city_size == 0u) {
     return false;
   }
   out_city[0] = '\0';
+  if (out_status != NULL) {
+    *out_status = 0;
+  }
 
   cJSON* root = cJSON_ParseWithOpts(json, NULL, 1);
   if (root == NULL) {
@@ -632,6 +635,9 @@ bool weather_service_parse_tencent_geo_json(const char* json, double* out_lat,
   bool ok = false;
   const cJSON* status = cJSON_GetObjectItemCaseSensitive(root, "status");
   const cJSON* result = cJSON_GetObjectItemCaseSensitive(root, "result");
+  if (out_status != NULL && cJSON_IsNumber(status)) {
+    *out_status = status->valueint;
+  }
   if (cJSON_IsNumber(status) && status->valueint == 0 &&
       cJSON_IsObject(result)) {
     const cJSON* location =
@@ -737,6 +743,9 @@ typedef struct {
   volatile bool connected;
   volatile bool closed;
   volatile bool error;
+  /** 最近一次连接失败的 err_t；由 tcpip 线程写入、天气任务读取。
+   *  tcpip 线程里不能调用 printf（stdio 互斥量不可用），所以只记值。 */
+  volatile int last_error;
   uint32_t rx_head;
   uint32_t rx_tail;
   uint8_t rx_ring[kWeatherRingBytes];
@@ -772,6 +781,9 @@ typedef enum {
 } WeatherErrorCode;
 
 static volatile int s_error_code = kWeatherErrorNone;
+/* 最近一次定位链路里 mbedTLS 返回的原始错误码。串口日志可能因 supervisor
+ * 刷屏丢行，把它附到“定位失败”那一行，才能一次看清失败原因。 */
+static volatile int s_last_tls_error = 0;
 /* 置位后天气任务跳过退避等待，立刻重试一次；由 USB 诊断指令触发。 */
 static volatile bool s_refresh_requested = false;
 
@@ -819,6 +831,9 @@ static bool s_ip_loc_done = false;
  * 这个独立标志让 USB info 仍能报出 geo。 */
 static volatile bool s_geo_failed = false;
 static bool s_last_wifi_ready = false;
+/* 腾讯定位返回配额/权限类错误后置位：本次运行不再请求，避免每个刷新周期
+ * 都白打一次已超限的接口。重启后自动清零，配额恢复即可重新启用。 */
+static bool s_tencent_blocked = false;
 
 static void weather_mutex_init(void) {
   if (s_weather_mutex == NULL) {
@@ -915,8 +930,10 @@ static err_t weather_tcp_recv(void* argument, struct tcp_pcb* pcb,
 }
 
 static void weather_tcp_error(void* argument, err_t error) {
-  (void)error;
   WeatherTlsConn* conn = (WeatherTlsConn*)argument;
+  /* err_t 是区分“对端 RST”“无路由”“超时”的唯一证据。回调运行在 tcpip
+   * 线程，这里只记录数值，由天气任务在失败路径上打印。 */
+  conn->last_error = (int)error;
   conn->error = true;
   conn->closed = true;
   conn->pcb = NULL;
@@ -931,6 +948,7 @@ static err_t weather_tcp_connected(void* argument, struct tcp_pcb* pcb,
     conn->pcb = pcb;
     conn->connected = true;
   } else {
+    conn->last_error = (int)error;
     conn->error = true;
   }
   xSemaphoreGive(conn->connected_sem);
@@ -1011,12 +1029,14 @@ static bool weather_tcp_open(uint32_t connect_timeout_ms) {
   s_conn.connected = false;
   s_conn.closed = false;
   s_conn.error = false;
+  s_conn.last_error = 0;
   s_conn.rx_head = 0;
   s_conn.rx_tail = 0;
   xSemaphoreTake(s_conn.connected_sem, 0);
   xSemaphoreTake(s_conn.rx_sem, 0);
 
   struct tcp_pcb* pcb = NULL;
+  const TickType_t connect_started = xTaskGetTickCount();
   LOCK_TCPIP_CORE();
   pcb = tcp_new_ip_type(IPADDR_TYPE_V4);
   if (pcb != NULL) {
@@ -1044,6 +1064,14 @@ static bool weather_tcp_open(uint32_t connect_timeout_ms) {
       !s_conn.connected || s_conn.error) {
     s_error_code = kWeatherErrorTcp;
     weather_log_error("TCP 连接超时", -1);
+    /* 打印目标地址与等待耗时：SYN 被丢弃会等到超时，收到 RST 则在
+     * 一个 RTT 内就返回，两者对应完全不同的现场处置方式。 */
+    printf(
+        "TCP 连接失败：目标 %s:%d，等待 %u ms，err=%d"
+        "（-14=RST -13=ABRT -11=CONN -4=RTE）\n",
+        ipaddr_ntoa(&s_dns_address), (int)kWeatherPort,
+        (unsigned)pdTICKS_TO_MS(xTaskGetTickCount() - connect_started),
+        (int)s_conn.last_error);
     weather_tcp_close();
     return false;
   }
@@ -1329,14 +1357,19 @@ static char* weather_geo_fetch_body(const char* host, const char* path,
                                     size_t* out_length) {
   s_tls_recv_calls = 0;
   s_tls_recv_timeouts = 0;
+  s_last_tls_error = 0;
   int error = mbedtls_ssl_session_reset(&s_ssl);
   if (error != 0) {
+    s_error_code = kWeatherErrorTls;
+    s_last_tls_error = error;
     weather_log_error("重置 IP 定位 TLS 会话", error);
     return NULL;
   }
   s_request_host = host;
   error = mbedtls_ssl_set_hostname(&s_ssl, s_request_host);
   if (error != 0) {
+    s_error_code = kWeatherErrorTls;
+    s_last_tls_error = error;
     weather_log_error("设置定位 TLS 主机名", error);
     return NULL;
   }
@@ -1349,6 +1382,8 @@ static char* weather_geo_fetch_body(const char* host, const char* path,
 
   error = mbedtls_ssl_handshake(&s_ssl);
   if (error != 0) {
+    s_error_code = kWeatherErrorTls;
+    s_last_tls_error = error;
     weather_log_error("IP 定位 TLS 握手", error);
     printf("定位握手诊断：TLS 读取 %u 次，等待超时 %u 次。\n",
            (unsigned)s_tls_recv_calls, (unsigned)s_tls_recv_timeouts);
@@ -1358,12 +1393,14 @@ static char* weather_geo_fetch_body(const char* host, const char* path,
   FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
 
   if (!weather_send_geo_request(host, path)) {
+    s_error_code = kWeatherErrorHttp;
     weather_tcp_close();
     return NULL;
   }
 
   size_t length = 0;
   if (!weather_read_response(&length)) {
+    s_error_code = kWeatherErrorHttp;
     weather_tcp_close();
     return NULL;
   }
@@ -1376,6 +1413,7 @@ static char* weather_geo_fetch_body(const char* host, const char* path,
   if (body == NULL || body_length == 0) {
     /* 这是定位链路上唯一的静默失败点：TCP 与 TLS 都成功、但响应体取不到
      * 时，上层只会看到“定位失败”，无法判断是代理拦截还是服务器异常。 */
+    s_error_code = kWeatherErrorHttp;
     weather_log_error("解析定位 HTTP 响应", -1);
     return NULL;
   }
@@ -1454,8 +1492,20 @@ static bool weather_fetch_tencent_location(void) {
   }
 
   char city[32] = {0};
+  int status = 0;
   if (!weather_service_parse_tencent_geo_json(body, &s_latitude, &s_longitude,
-                                              city, sizeof(city))) {
+                                              city, sizeof(city), &status)) {
+    /* 解析失败说明 HTTP 与 TLS 都已成功，问题在响应内容本身（Key 被拒、
+     * 配额超限或返回了错误页）。打印截断后的响应体，一次就能看清 status。 */
+    s_error_code = kWeatherErrorJson;
+    printf("腾讯定位响应解析失败（status=%d），响应体：%.200s\n", status, body);
+    /* 121=日调用量超限，111=签名校验失败，311=Key 非法：这类错误重试
+     * 没有意义，本次运行内不再请求腾讯，直接走离线城市表，避免继续消耗
+     * 本就已耗尽的配额。 */
+    if (status == 121 || status == 111 || status == 311) {
+      s_tencent_blocked = true;
+      printf("腾讯定位暂停（status=%d），本次运行改用离线城市表。\n", status);
+    }
     return false;
   }
   if (city[0] != '\0') {
@@ -1472,12 +1522,15 @@ static bool weather_fetch_tencent_location(void) {
 
 /* 优先腾讯位置服务（配置 Key 时），失败再回退免 Key 源。 */
 static bool weather_fetch_ip_location(void) {
-  if (kFirmwareTencentMapKey[0] != '\0') {
+  if (kFirmwareTencentMapKey[0] != '\0' && !s_tencent_blocked) {
     FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
     if (weather_fetch_tencent_location()) {
       return true;
     }
-    printf("腾讯位置服务定位失败，回退免 Key 源。\n");
+    /* 带上失败阶段码：串口日志在 supervisor 刷屏时可能丢行，阶段码是
+     * 唯一还能确认“卡在 DNS / TCP / TLS / HTTP 哪一步”的信息。 */
+    printf("腾讯位置服务定位失败（阶段 %s，err=%d），回退免 Key 源。\n",
+           weather_error_name(s_error_code), s_last_tls_error);
   }
 
   for (size_t i = 0; i < sizeof(kGeoProviders) / sizeof(kGeoProviders[0]);

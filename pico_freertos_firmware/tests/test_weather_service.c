@@ -134,7 +134,7 @@ int main(void) {
       "{\"status\":0,\"result\":{\"location\":{\"lat\":29.89,"
       "\"lng\":121.79},\"ad_info\":{\"city\":\"宁波市\","
       "\"district\":\"北仑区\"}}}",
-      &lat, &lon, city, sizeof(city)));
+      &lat, &lon, city, sizeof(city), NULL));
   assert(lat > 29.88 && lat < 29.90);
   assert(lon > 121.78 && lon < 121.80);
   assert(strcmp(city, "宁波市") == 0);
@@ -145,14 +145,14 @@ int main(void) {
   assert(weather_service_parse_tencent_geo_json(
       "{\"status\":0,\"result\":{\"location\":{\"lat\":29.89,\"lng\":121.79},"
       "\"ad_info\":{\"province\":\"浙江省\",\"district\":\"江北区\"}}}",
-      &lat, &lon, city, sizeof(city)));
+      &lat, &lon, city, sizeof(city), NULL));
   assert(strcmp(city, "江北区") == 0);
 
   city[0] = '\0';
   assert(weather_service_parse_tencent_geo_json(
       "{\"status\":0,\"result\":{\"location\":{\"lat\":29.89,\"lng\":121.79},"
       "\"ad_info\":{\"province\":\"浙江省\"}}}",
-      &lat, &lon, city, sizeof(city)));
+      &lat, &lon, city, sizeof(city), NULL));
   assert(strcmp(city, "浙江省") == 0);
 
   /* 中文判定：英文城市名必须被拒绝，否则 ip.sb / ipinfo.io 回退时
@@ -202,19 +202,22 @@ int main(void) {
                                         121.5513, matched, sizeof(matched)));
   }
 
-  /* status 非 0、缺坐标、越界都要拒绝，且不修改输出。 */
+  /* status 非 0、缺坐标、越界都要拒绝，且不修改输出。
+   * status 通过 out_status 回传：调用方据此区分“配额超限”与“报文损坏”。 */
   lat = 1.0;
   lon = 2.0;
+  int status = 0;
   assert(!weather_service_parse_tencent_geo_json(
       "{\"status\":311,\"message\":\"key error\"}", &lat, &lon, city,
-      sizeof(city)));
+      sizeof(city), &status));
+  assert(status == 311);
   assert(!weather_service_parse_tencent_geo_json(
       "{\"status\":0,\"result\":{\"ad_info\":{\"city\":\"宁波市\"}}}", &lat,
-      &lon, city, sizeof(city)));
+      &lon, city, sizeof(city), NULL));
   assert(!weather_service_parse_tencent_geo_json(
       "{\"status\":0,\"result\":{\"location\":{\"lat\":91,"
       "\"lng\":121.79}}}",
-      &lat, &lon, city, sizeof(city)));
+      &lat, &lon, city, sizeof(city), NULL));
   assert(lat == 1.0 && lon == 2.0);
 
   /* loc 缺分隔符、非数字、越界时必须拒绝，且不修改输出。 */

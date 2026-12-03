@@ -31,10 +31,13 @@ bool weather_service_parse_geo_json(const char* json, double* out_lat,
  *
  * 读取 result.location.lat/lng 与 result.ad_info 中的城市名；城市名按
  * “city -> district -> province”降级取值，status 必须为 0，坐标越界或
- * 坐标缺失返回 false 且不修改输出。 */
+ * 坐标缺失返回 false 且不修改输出。
+ *
+ * out_status 可为 NULL；非 NULL 时总是写入响应里的 status（解析失败也写），
+ * 供调用方区分“Key 配额超限（121）”“Key 非法（311）”与真正的报文损坏。 */
 bool weather_service_parse_tencent_geo_json(const char* json, double* out_lat,
                                             double* out_lon, char* out_city,
-                                            size_t city_size);
+                                            size_t city_size, int* out_status);
 
 /* 判断 UTF-8 文本中是否至少包含一个汉字（U+4E00–U+9FFF）。
  *
