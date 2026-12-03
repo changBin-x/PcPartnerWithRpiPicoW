@@ -14,7 +14,8 @@ PASSWORD = "口令"
 ## tencent_secrets.py（可选）
 
 腾讯位置服务 WebService Key，用于把公网 IP 定位到区县并显示中文城市名。
-不配置时固件回退 api.ip.sb / ipinfo.io 免 Key 定位，城市名可能是英文。
+不配置时固件回退 api.ip.sb / ipinfo.io 免 Key 定位；这两个源只返回英文
+城市名，固件会保留已有中文名或显示「本地」，不会把英文刷到屏幕上。
 
 ```python
 TENCENT_MAP_KEY = "你的 Key"

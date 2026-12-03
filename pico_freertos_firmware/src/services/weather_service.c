@@ -241,7 +241,10 @@ static void weather_copy_trimmed(char* destination, size_t capacity,
     }
     if (length > 0 && ((unsigned char)source[length - 1] & 0x80u) != 0u) {
       unsigned char lead = (unsigned char)source[length - 1];
-      int need = (lead >= 0xF0u) ? 4 : (lead >= 0xE0u) ? 3 : (lead >= 0xC0u) ? 2 : 1;
+      int need = (lead >= 0xF0u)   ? 4
+                 : (lead >= 0xE0u) ? 3
+                 : (lead >= 0xC0u) ? 2
+                                   : 1;
       if (need > 1) {
         --length;
       }
@@ -249,6 +252,58 @@ static void weather_copy_trimmed(char* destination, size_t capacity,
   }
   memcpy(destination, source, length);
   destination[length] = '\0';
+}
+
+/* 判断文本中是否至少包含一个中日韩统一表意文字（U+4E00–U+9FFF）。
+ *
+ * 定位源的返回语言不受控：腾讯位置服务返回“宁波市”，而 ip.sb / ipinfo.io
+ * 返回 “Hangzhou”。屏幕只留一行城市名，混入英文会破坏中文排版，因此这里
+ * 用码点判断而不是简单的字节前缀猜测；遇到非法 UTF-8 直接返回 false，
+ * 让调用方走“本地”兜底，避免把乱码显示出去。
+ *
+ * @param text 以 NUL 结尾的 UTF-8 文本，可为 NULL。
+ * @return 含至少一个汉字返回 true，否则返回 false。
+ */
+bool weather_service_text_is_chinese(const char* text) {
+  if (text == NULL) {
+    return false;
+  }
+
+  const unsigned char* cursor = (const unsigned char*)text;
+  while (*cursor != 0u) {
+    unsigned int code = 0u;
+    int extra = 0;
+
+    if (*cursor < 0x80u) {
+      ++cursor;
+      continue;
+    }
+    if ((*cursor & 0xE0u) == 0xC0u) {
+      code = (unsigned int)(*cursor & 0x1Fu);
+      extra = 1;
+    } else if ((*cursor & 0xF0u) == 0xE0u) {
+      code = (unsigned int)(*cursor & 0x0Fu);
+      extra = 2;
+    } else if ((*cursor & 0xF8u) == 0xF0u) {
+      code = (unsigned int)(*cursor & 0x07u);
+      extra = 3;
+    } else {
+      return false;
+    }
+
+    ++cursor;
+    for (int i = 0; i < extra; ++i) {
+      if ((*cursor & 0xC0u) != 0x80u) {
+        return false;
+      }
+      code = (code << 6) | (unsigned int)(*cursor & 0x3Fu);
+      ++cursor;
+    }
+    if (code >= 0x4E00u && code <= 0x9FFFu) {
+      return true;
+    }
+  }
+  return false;
 }
 
 static bool weather_text_is_empty(const char* text) {
@@ -358,12 +413,12 @@ bool weather_service_parse_json(const char* json, WeatherData* out) {
   const cJSON* current = cJSON_GetObjectItemCaseSensitive(root, "current");
   if (cJSON_IsObject(current)) {
     double temperature = 0.0;
-    const cJSON* code = cJSON_GetObjectItemCaseSensitive(current, "weather_code");
+    const cJSON* code =
+        cJSON_GetObjectItemCaseSensitive(current, "weather_code");
     if (weather_temperature(
             cJSON_GetObjectItemCaseSensitive(current, "temperature_2m"),
             &temperature) &&
-        temperature >= -80.0 && temperature <= 70.0 &&
-        cJSON_IsNumber(code)) {
+        temperature >= -80.0 && temperature <= 70.0 && cJSON_IsNumber(code)) {
       int wmo = (int)code->valuedouble;
       /* 城市名由 IP 定位阶段写入 out.city，这里只填天气字段，整体赋值会
        * 把调用方预设的城市名清掉。 */
@@ -485,10 +540,8 @@ bool weather_service_parse_tencent_geo_json(const char* json, double* out_lat,
       cJSON_IsObject(result)) {
     const cJSON* location =
         cJSON_GetObjectItemCaseSensitive(result, "location");
-    const cJSON* lat =
-        cJSON_GetObjectItemCaseSensitive(location, "lat");
-    const cJSON* lng =
-        cJSON_GetObjectItemCaseSensitive(location, "lng");
+    const cJSON* lat = cJSON_GetObjectItemCaseSensitive(location, "lat");
+    const cJSON* lng = cJSON_GetObjectItemCaseSensitive(location, "lng");
     if (cJSON_IsNumber(lat) && cJSON_IsNumber(lng) &&
         lat->valuedouble >= -90.0 && lat->valuedouble <= 90.0 &&
         lng->valuedouble >= -180.0 && lng->valuedouble <= 180.0) {
@@ -496,10 +549,18 @@ bool weather_service_parse_tencent_geo_json(const char* json, double* out_lat,
       *out_lon = lng->valuedouble;
       const cJSON* ad_info =
           cJSON_GetObjectItemCaseSensitive(result, "ad_info");
-      const cJSON* city =
-          cJSON_GetObjectItemCaseSensitive(ad_info, "city");
-      if (cJSON_IsString(city) && city->valuestring != NULL) {
-        weather_copy_trimmed(out_city, city_size, city->valuestring);
+      /* 城市名按“市 -> 区 -> 省”降级取值：少数 IP 只能定位到省级，
+       * 或直辖市只回 province；三级都缺时留空，由调用方决定兜底文案。 */
+      static const char* const kCityFields[] = {"city", "district", "province"};
+      for (size_t i = 0; i < sizeof(kCityFields) / sizeof(kCityFields[0]);
+           ++i) {
+        const cJSON* item =
+            cJSON_GetObjectItemCaseSensitive(ad_info, kCityFields[i]);
+        if (cJSON_IsString(item) && item->valuestring != NULL &&
+            item->valuestring[0] != '\0') {
+          weather_copy_trimmed(out_city, city_size, item->valuestring);
+          break;
+        }
       }
       ok = true;
     }
@@ -648,6 +709,9 @@ static uint32_t s_last_push_tick = 0u;
 static double s_latitude = 39.9042;
 static double s_longitude = 116.4074;
 static char s_dynamic_city[32] = "北京";
+/* 当前城市名是否来自中文定位源。为 false 时说明还在用默认值或只拿到英文
+ * 城市名，此时不能用英文覆盖屏幕，否则天气行会变成 “Hangzhou”。 */
+static bool s_city_is_chinese = false;
 static bool s_ip_loc_done = false;
 /* 最近一次定位是否失败；天气拉取成功时 s_error_code 会被清成 none，
  * 这个独立标志让 USB info 仍能报出 geo。 */
@@ -788,9 +852,8 @@ static bool weather_resolve(void) {
 
   err_t error = ERR_OK;
   LOCK_TCPIP_CORE();
-  error =
-      dns_gethostbyname(s_request_host, &s_dns_address, weather_dns_found,
-                        NULL);
+  error = dns_gethostbyname(s_request_host, &s_dns_address, weather_dns_found,
+                            NULL);
   UNLOCK_TCPIP_CORE();
 
   if (error == ERR_OK) {
@@ -869,8 +932,8 @@ static bool weather_tcp_open(uint32_t connect_timeout_ms) {
     return false;
   }
 
-  if (xSemaphoreTake(s_conn.connected_sem,
-                     pdMS_TO_TICKS(connect_timeout_ms)) != pdTRUE ||
+  if (xSemaphoreTake(s_conn.connected_sem, pdMS_TO_TICKS(connect_timeout_ms)) !=
+          pdTRUE ||
       !s_conn.connected || s_conn.error) {
     s_error_code = kWeatherErrorTcp;
     weather_log_error("TCP 连接超时", -1);
@@ -1037,8 +1100,8 @@ static bool weather_tls_init(void) {
   mbedtls_ssl_conf_ca_chain(&s_conf, &s_ca, NULL);
   /* ECDHE 只提供 P-256：P-384 点乘在 RP2040 上没有硬件加速，会把 TLS
    * 握手拖到几十秒。证书链里的 P-384 验签仍由配置中的曲线宏支持。 */
-  static const mbedtls_ecp_group_id kEcdheCurves[] = {
-      MBEDTLS_ECP_DP_SECP256R1, MBEDTLS_ECP_DP_NONE};
+  static const mbedtls_ecp_group_id kEcdheCurves[] = {MBEDTLS_ECP_DP_SECP256R1,
+                                                      MBEDTLS_ECP_DP_NONE};
   mbedtls_ssl_conf_curves(&s_conf, kEcdheCurves);
   mbedtls_ssl_conf_rng(&s_conf, mbedtls_ctr_drbg_random, &s_drbg);
   mbedtls_ssl_conf_read_timeout(&s_conf, kWeatherTlsWaitMs);
@@ -1061,19 +1124,18 @@ static bool weather_tls_init(void) {
 }
 
 static bool weather_send_request(void) {
-  int length =
-      snprintf(s_request, sizeof(s_request),
-               "GET /v1/forecast?latitude=%.4f&longitude=%.4f"
-               "&current=temperature_2m,weather_code"
-               "&timezone=Asia%%2FShanghai HTTP/1.1\r\n"
-               "Host: " kForecastHost
-               "\r\n"
-               "User-Agent: Pico-W-Weather/1.0\r\n"
-               "Accept: application/json\r\n"
-               "Accept-Encoding: identity\r\n"
-               "Connection: close\r\n"
-               "\r\n",
-               s_latitude, s_longitude);
+  int length = snprintf(s_request, sizeof(s_request),
+                        "GET /v1/forecast?latitude=%.4f&longitude=%.4f"
+                        "&current=temperature_2m,weather_code"
+                        "&timezone=Asia%%2FShanghai HTTP/1.1\r\n"
+                        "Host: " kForecastHost
+                        "\r\n"
+                        "User-Agent: Pico-W-Weather/1.0\r\n"
+                        "Accept: application/json\r\n"
+                        "Accept-Encoding: identity\r\n"
+                        "Connection: close\r\n"
+                        "\r\n",
+                        s_latitude, s_longitude);
   if (length <= 0 || (size_t)length >= sizeof(s_request)) {
     weather_log_error("构造请求", -1);
     return false;
@@ -1127,16 +1189,15 @@ static bool weather_read_response(size_t* out_length) {
 
 /* 构造并发送一次 IP 定位 GET；host 与 path 由调用方给出。 */
 static bool weather_send_geo_request(const char* host, const char* path) {
-  int length =
-      snprintf(s_request, sizeof(s_request),
-               "GET %s HTTP/1.1\r\n"
-               "Host: %s\r\n"
-               "User-Agent: Pico-W-Weather/1.0\r\n"
-               "Accept: application/json\r\n"
-               "Accept-Encoding: identity\r\n"
-               "Connection: close\r\n"
-               "\r\n",
-               path, host);
+  int length = snprintf(s_request, sizeof(s_request),
+                        "GET %s HTTP/1.1\r\n"
+                        "Host: %s\r\n"
+                        "User-Agent: Pico-W-Weather/1.0\r\n"
+                        "Accept: application/json\r\n"
+                        "Accept-Encoding: identity\r\n"
+                        "Connection: close\r\n"
+                        "\r\n",
+                        path, host);
   if (length <= 0 || (size_t)length >= sizeof(s_request)) {
     weather_log_error("构造IP定位请求", -1);
     return false;
@@ -1199,7 +1260,8 @@ static char* weather_geo_fetch_body(const char* host, const char* path,
   FIRMWARE_CHECK_IN(kSupervisorSlotWeather);
 
   size_t body_length = 0;
-  char* body = (char*)weather_service_http_body(s_response, length, &body_length);
+  char* body =
+      (char*)weather_service_http_body(s_response, length, &body_length);
   if (body == NULL || body_length == 0) {
     return NULL;
   }
@@ -1221,22 +1283,31 @@ static bool weather_fetch_geo_provider(const WeatherGeoProvider* provider) {
                                       sizeof(city))) {
     return false;
   }
-  /* 定位源不一定给城市名。此时保留坐标，但城市必须改成“本地”，
-   * 否则会把当地温度标成北京。 */
-  if (city[0] != '\0') {
+  /* 中文城市名才允许上屏：免 Key 源（ip.sb / ipinfo.io）返回 “Hangzhou”
+   * 这类英文名，直接覆盖会让天气行变成英文。此时保留上一次的中文城市，
+   * 若还停在默认“北京”，改成“本地”——绝不能把当地温度标成北京。 */
+  if (city[0] != '\0' && weather_service_text_is_chinese(city)) {
     snprintf(s_dynamic_city, sizeof(s_dynamic_city), "%s", city);
-  } else if (strcmp(s_dynamic_city, "北京") == 0) {
+    s_city_is_chinese = true;
+  } else if (!s_city_is_chinese && strcmp(s_dynamic_city, "北京") == 0) {
     snprintf(s_dynamic_city, sizeof(s_dynamic_city), "本地");
   }
-  printf("IP 定位成功（%s）：%.4f, %.4f，城市 %s\n", provider->host,
-         s_latitude, s_longitude, s_dynamic_city);
+  if (city[0] != '\0' && !weather_service_text_is_chinese(city)) {
+    printf("定位源 %s 返回非中文城市名“%s”，已忽略。\n", provider->host, city);
+  }
+  printf("IP 定位成功（%s）：%.4f, %.4f，城市 %s\n", provider->host, s_latitude,
+         s_longitude, s_dynamic_city);
   return true;
 }
 
-/* 显示层只显示城市名；腾讯返回“宁波市”时去掉“市”后缀。 */
+/* 显示层只显示城市名：去掉“市 / 省”后缀（腾讯的省级兜底会给“浙江省”）。 */
 static void weather_trim_city_suffix(char* city) {
   const size_t length = strlen(city);
-  if (length >= 3 && strcmp(city + length - 3, "市") == 0) {
+  if (length < 3) {
+    return;
+  }
+  if (strcmp(city + length - 3, "市") == 0 ||
+      strcmp(city + length - 3, "省") == 0) {
     city[length - 3] = '\0';
   }
 }
@@ -1244,9 +1315,8 @@ static void weather_trim_city_suffix(char* city) {
 /* 腾讯位置服务 IP 定位：中文省市区 + 区县中心坐标。Key 为空时调用方跳过。 */
 static bool weather_fetch_tencent_location(void) {
   char path[160];
-  const int written =
-      snprintf(path, sizeof(path), "/ws/location/v1/ip?key=%s",
-               kFirmwareTencentMapKey);
+  const int written = snprintf(path, sizeof(path), "/ws/location/v1/ip?key=%s",
+                               kFirmwareTencentMapKey);
   if (written <= 0 || (size_t)written >= sizeof(path)) {
     weather_log_error("构造腾讯定位请求", -1);
     return false;
@@ -1258,13 +1328,14 @@ static bool weather_fetch_tencent_location(void) {
   }
 
   char city[32] = {0};
-  if (!weather_service_parse_tencent_geo_json(
-          body, &s_latitude, &s_longitude, city, sizeof(city))) {
+  if (!weather_service_parse_tencent_geo_json(body, &s_latitude, &s_longitude,
+                                              city, sizeof(city))) {
     return false;
   }
   if (city[0] != '\0') {
     weather_trim_city_suffix(city);
     snprintf(s_dynamic_city, sizeof(s_dynamic_city), "%s", city);
+    s_city_is_chinese = true;
   } else if (strcmp(s_dynamic_city, "北京") == 0) {
     snprintf(s_dynamic_city, sizeof(s_dynamic_city), "本地");
   }
@@ -1406,12 +1477,13 @@ static int weather_fetch_once(void) {
   }
   weather_unlock();
   /* 三段耗时是现场判断“慢在 DNS/TCP、TLS 握手还是响应”的唯一依据。 */
-  printf("天气阶段耗时：连接 %u ms，握手 %u ms，请求+响应 %u ms；"
-         "TLS 读取 %u 次，等待超时 %u 次。\n",
-         (unsigned)pdTICKS_TO_MS(connected_at - started),
-         (unsigned)pdTICKS_TO_MS(handshaked_at - connected_at),
-         (unsigned)pdTICKS_TO_MS(responded_at - handshaked_at),
-         (unsigned)s_tls_recv_calls, (unsigned)s_tls_recv_timeouts);
+  printf(
+      "天气阶段耗时：连接 %u ms，握手 %u ms，请求+响应 %u ms；"
+      "TLS 读取 %u 次，等待超时 %u 次。\n",
+      (unsigned)pdTICKS_TO_MS(connected_at - started),
+      (unsigned)pdTICKS_TO_MS(handshaked_at - connected_at),
+      (unsigned)pdTICKS_TO_MS(responded_at - handshaked_at),
+      (unsigned)s_tls_recv_calls, (unsigned)s_tls_recv_timeouts);
   if (committed) {
     printf("天气更新：%s %s %d℃。\n", weather.city, weather.weather,
            weather.temperature);

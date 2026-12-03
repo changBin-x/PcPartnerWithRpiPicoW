@@ -55,31 +55,26 @@ int main(void) {
   assert(weather_service_http_body(incomplete, strlen(incomplete),
                                    &body_length) == NULL);
 
-  expect_json(
-      "{\"current\":{\"temperature_2m\":16,\"weather_code\":45}}",
-      "雾", 16);
+  expect_json("{\"current\":{\"temperature_2m\":16,\"weather_code\":45}}", "雾",
+              16);
 
-  expect_json(
-      "{\"current\":{\"temperature_2m\":25.6,\"weather_code\":0}}",
-      "晴", 25);
+  expect_json("{\"current\":{\"temperature_2m\":25.6,\"weather_code\":0}}",
+              "晴", 25);
 
   /* WMO 码映射与未知码兜底。 */
-  expect_json(
-      "{\"current\":{\"temperature_2m\":-2,\"weather_code\":95}}",
-      "雷阵雨", -2);
-  expect_json(
-      "{\"current\":{\"temperature_2m\":7,\"weather_code\":77}}",
-      "毛毛雨", 7);
-  expect_json(
-      "{\"current\":{\"temperature_2m\":7,\"weather_code\":42}}",
-      "未知", 7);
+  expect_json("{\"current\":{\"temperature_2m\":-2,\"weather_code\":95}}",
+              "雷阵雨", -2);
+  expect_json("{\"current\":{\"temperature_2m\":7,\"weather_code\":77}}",
+              "毛毛雨", 7);
+  expect_json("{\"current\":{\"temperature_2m\":7,\"weather_code\":42}}",
+              "未知", 7);
 
   WeatherData data;
   memset(&data, 0, sizeof(data));
   assert(!weather_service_parse_json("{\"current\":{}}", &data));
   assert(!weather_service_parse_json("{\"current\":{}} trailing", &data));
-  assert(!weather_service_parse_json(
-      "{\"current\":{\"temperature_2m\":16}}", &data));
+  assert(!weather_service_parse_json("{\"current\":{\"temperature_2m\":16}}",
+                                     &data));
   assert(!weather_service_parse_json(
       "{\"current\":{\"temperature_2m\":100,\"weather_code\":0}}", &data));
   assert(!weather_service_parse_json(
@@ -110,12 +105,12 @@ int main(void) {
   lat = 1.0;
   lon = 2.0;
   assert(!weather_service_parse_geo_json(
-      "{\"success\":false,\"latitude\":29.8,\"longitude\":121.5}",
-      &lat, &lon, city, sizeof(city)));
+      "{\"success\":false,\"latitude\":29.8,\"longitude\":121.5}", &lat, &lon,
+      city, sizeof(city)));
   assert(lat == 1.0 && lon == 2.0);
   assert(!weather_service_parse_geo_json(
-      "{\"success\":true,\"latitude\":100,\"longitude\":121.5}",
-      &lat, &lon, city, sizeof(city)));
+      "{\"success\":true,\"latitude\":100,\"longitude\":121.5}", &lat, &lon,
+      city, sizeof(city)));
   assert(!weather_service_parse_geo_json(NULL, &lat, &lon, city, sizeof(city)));
   assert(!weather_service_parse_geo_json("not json", &lat, &lon, city,
                                          sizeof(city)));
@@ -125,8 +120,8 @@ int main(void) {
   lon = 0.0;
   city[0] = '\0';
   assert(weather_service_parse_geo_json(
-      "{\"city\":\"Hangzhou\",\"loc\":\"30.2936,120.1614\"}", &lat, &lon,
-      city, sizeof(city)));
+      "{\"city\":\"Hangzhou\",\"loc\":\"30.2936,120.1614\"}", &lat, &lon, city,
+      sizeof(city)));
   assert(lat > 30.29 && lat < 30.30);
   assert(lon > 120.16 && lon < 120.17);
   assert(strcmp(city, "Hangzhou") == 0);
@@ -144,6 +139,35 @@ int main(void) {
   assert(lon > 121.78 && lon < 121.80);
   assert(strcmp(city, "宁波市") == 0);
 
+  /* 城市名按“市 -> 区 -> 省”降级：部分 IP 只能定位到区或省，
+   * 屏幕仍要显示中文地名，不能退回默认“北京”。 */
+  city[0] = '\0';
+  assert(weather_service_parse_tencent_geo_json(
+      "{\"status\":0,\"result\":{\"location\":{\"lat\":29.89,\"lng\":121.79},"
+      "\"ad_info\":{\"province\":\"浙江省\",\"district\":\"江北区\"}}}",
+      &lat, &lon, city, sizeof(city)));
+  assert(strcmp(city, "江北区") == 0);
+
+  city[0] = '\0';
+  assert(weather_service_parse_tencent_geo_json(
+      "{\"status\":0,\"result\":{\"location\":{\"lat\":29.89,\"lng\":121.79},"
+      "\"ad_info\":{\"province\":\"浙江省\"}}}",
+      &lat, &lon, city, sizeof(city)));
+  assert(strcmp(city, "浙江省") == 0);
+
+  /* 中文判定：英文城市名必须被拒绝，否则 ip.sb / ipinfo.io 回退时
+   * 会把 “Hangzhou” 直接刷到屏幕上。 */
+  assert(weather_service_text_is_chinese("宁波"));
+  assert(weather_service_text_is_chinese("Ningbo 宁波"));
+  assert(!weather_service_text_is_chinese("Hangzhou"));
+  assert(!weather_service_text_is_chinese(""));
+  assert(!weather_service_text_is_chinese(NULL));
+  {
+    /* 截断的 UTF-8 三字节序列不得被误判为汉字。 */
+    const char broken[] = {(char)0xE5, (char)0xAE, '\0'};
+    assert(!weather_service_text_is_chinese(broken));
+  }
+
   /* status 非 0、缺坐标、越界都要拒绝，且不修改输出。 */
   lat = 1.0;
   lon = 2.0;
@@ -151,8 +175,8 @@ int main(void) {
       "{\"status\":311,\"message\":\"key error\"}", &lat, &lon, city,
       sizeof(city)));
   assert(!weather_service_parse_tencent_geo_json(
-      "{\"status\":0,\"result\":{\"ad_info\":{\"city\":\"宁波市\"}}}",
-      &lat, &lon, city, sizeof(city)));
+      "{\"status\":0,\"result\":{\"ad_info\":{\"city\":\"宁波市\"}}}", &lat,
+      &lon, city, sizeof(city)));
   assert(!weather_service_parse_tencent_geo_json(
       "{\"status\":0,\"result\":{\"location\":{\"lat\":91,"
       "\"lng\":121.79}}}",
@@ -162,15 +186,15 @@ int main(void) {
   /* loc 缺分隔符、非数字、越界时必须拒绝，且不修改输出。 */
   lat = 1.0;
   lon = 2.0;
-  assert(!weather_service_parse_geo_json("{\"loc\":\"30.2936\"}",
-                                         &lat, &lon, city, sizeof(city)));
+  assert(!weather_service_parse_geo_json("{\"loc\":\"30.2936\"}", &lat, &lon,
+                                         city, sizeof(city)));
   assert(lat == 1.0 && lon == 2.0);
-  assert(!weather_service_parse_geo_json("{\"loc\":\"30.2936,abc\"}",
-                                         &lat, &lon, city, sizeof(city)));
-  assert(!weather_service_parse_geo_json("{\"loc\":\"91,120.1\"}",
-                                         &lat, &lon, city, sizeof(city)));
-  assert(!weather_service_parse_geo_json("{\"loc\":\"30.29,181\"}",
-                                         &lat, &lon, city, sizeof(city)));
+  assert(!weather_service_parse_geo_json("{\"loc\":\"30.2936,abc\"}", &lat,
+                                         &lon, city, sizeof(city)));
+  assert(!weather_service_parse_geo_json("{\"loc\":\"91,120.1\"}", &lat, &lon,
+                                         city, sizeof(city)));
+  assert(!weather_service_parse_geo_json("{\"loc\":\"30.29,181\"}", &lat, &lon,
+                                         city, sizeof(city)));
   assert(lat == 1.0 && lon == 2.0);
 
   /* 城市名超长多字节 UTF-8 截断测试：截断在 32 字节边界内不得撕裂字符 */
@@ -185,8 +209,8 @@ int main(void) {
 
   /* Geo JSON 带尾部非空垃圾应被 cJSON_ParseWithOpts 拒绝 */
   assert(!weather_service_parse_geo_json(
-      "{\"success\":true,\"latitude\":1,\"longitude\":2}\r\n0\r\n\r\n",
-      &lat, &lon, city, sizeof(city)));
+      "{\"success\":true,\"latitude\":1,\"longitude\":2}\r\n0\r\n\r\n", &lat,
+      &lon, city, sizeof(city)));
 
   /* 主机天气推送测试 */
   system_state_init();

@@ -29,11 +29,18 @@ bool weather_service_parse_geo_json(const char* json, double* out_lat,
 
 /* 解析腾讯位置服务 IP 定位 JSON（纯函数，便于测试）。
  *
- * 读取 result.location.lat/lng 与 result.ad_info.city（中文）；status 必须
- * 为 0，坐标越界或字段缺失返回 false 且不修改输出。 */
+ * 读取 result.location.lat/lng 与 result.ad_info 中的城市名；城市名按
+ * “city -> district -> province”降级取值，status 必须为 0，坐标越界或
+ * 坐标缺失返回 false 且不修改输出。 */
 bool weather_service_parse_tencent_geo_json(const char* json, double* out_lat,
                                             double* out_lon, char* out_city,
                                             size_t city_size);
+
+/* 判断 UTF-8 文本中是否至少包含一个汉字（U+4E00–U+9FFF）。
+ *
+ * 用于阻止英文城市名（ip.sb / ipinfo.io 的 “Hangzhou”）覆盖屏幕上的中文
+ * 城市；非法 UTF-8 一律返回 false，交由调用方使用“本地”兜底。 */
+bool weather_service_text_is_chinese(const char* text);
 
 /* 解析 Open-Meteo 实况天气 JSON（纯函数，便于宿主测试）。
  *
